@@ -14,6 +14,19 @@ export const agentComposerSubmission = z.object({
   profile: profileSelection,
 });
 
+export const draftProfileProvider = "draft-profile";
+
+export function draftProfileItem(projectId: string, profile: z.infer<typeof profileSelection>) {
+  return `${projectId}/${profile.kind}/${profile.id}`;
+}
+
+export function readDraftProfileItem(item: string) {
+  const [projectId, kind, id, extra] = item.split("/");
+  if (extra !== undefined) return null;
+  const parsed = agentComposerSubmission.safeParse({ projectId, profile: { kind, id } });
+  return parsed.success ? parsed.data : null;
+}
+
 // Allow just the composer fields and section placement. BB validates the
 // full provider options, prompt parts and environment when it spawns.
 const composerRequest = z.object({

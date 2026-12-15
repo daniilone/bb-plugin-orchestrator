@@ -6,8 +6,9 @@ import {
   orchestratorBindingSchema, teamBindingSchema, threadBadgeColorSchema, threadBadgeColorsTag, threadBadgesTag, threadModelTag,
   type AgentRole, type AgentTeam, type OrchestratorBinding, type TeamBinding, type ThreadBadges,
 } from "./agent-team-contract";
-import { agentComposerSubmission, agentThreadLaunchRpc, spawnAgentThread } from "./agent-thread-launch";
+import { agentComposerSubmission, agentThreadLaunchRpc, draftProfileProvider, readDraftProfileItem, spawnAgentThread } from "./agent-thread-launch";
 import { orchestratorUsageRpc } from "./orchestrator-usage-contract";
+import { createTeamRounds } from "./team-rounds";
 import { createTeamChat, type TeamChatRoom } from "./team-chat";
 import { createAssignmentThreads, reserveAvailable, reservePluginId, reserveRpc, reserveStartupMethod, reserveStartupReportMethod, startupDecisionSchema, type StartupSwitch } from "./reserve-integration";
 
@@ -15,11 +16,13 @@ const delegateTool = "orchestrator_delegate";
 const resultTool = "orchestrator_assignment_result";
 const listTeamsTool = "orchestrator_available_teams";
 const delegateTeamTool = "orchestrator_delegate_team";
+const followUpTeamTool = "orchestrator_follow_up_team";
 const teamResultTool = "orchestrator_complete_team_assignment";
 const profileTool = "orchestrator_current_profile";
 const chatReadTool = "orchestrator_read_team_chat";
 const chatPostTool = "orchestrator_post_team_message";
 const followUpTool = "orchestrator_follow_up_worker";
+const coordinatorTools = [listTeamsTool, delegateTeamTool, followUpTeamTool];
 const teamLeadTools = [delegateTool, resultTool, chatReadTool, chatPostTool, followUpTool];
 const workerTools = [chatReadTool, chatPostTool];
 const threadIdSchema = z.string().regex(/^[a-zA-Z0-9_-]+$/).max(128);
@@ -58,20 +61,23 @@ const signingKeyName = "agent-team-signing-key";
 const noAgentTools = { tools: [], skills: [] };
 // Leave space under BB's 32,768-character limit even when JSON expands escaped characters.
 const rolePreviewLimit = 350;
-const teamSelectionInstructions = "The user selected a Orchestrator team for this thread. Treat that selection as an explicit request to use its subagents.";
-const requiredDelegationInstructions = [
+const teamSelectionInstructions = "The user selected an Orchestrator team for this thread. You can use its configured workers as needed.";
+const assignmentLanguageInstructions = "Write the task you send to a team or worker, including follow-ups, in the language of the user's request unless the user explicitly asks for a different language. Preserve excerpts, code and identifiers as written. If the user specifies a language for the deliverable, pass that requirement on. If you received the assignment from another agent, carry its language requirements into any further delegation.";
+const coordinatorDelegationInstructions = [
+  assignmentLanguageInstructions,
   "For every new user request, including short questions and small changes, successfully delegate at least one concrete part of the request before doing the work yourself or giving a final answer.",
   "The selected profile is the user's standing request to delegate. Start assignments without seeking additional confirmation to use the team. This rule takes precedence over the instructions configured for the profile.",
   "Use the assignment's result in your final answer. For a follow-up that changes the work, involve the assigned team in the update or start a new assignment. Assignment notifications continue existing work and do not by themselves require new delegation.",
   "If delegation fails, try another suitable configured role or team if available. If delegation is still blocked, tell the user why and leave the request pending.",
 ].join("\n");
 const teamDelegationInstructions = [
-  requiredDelegationInstructions,
-  `Use ${delegateTool} to assign the work to at least one worker from the selected team. For a task received from a team coordinator, delegate to a worker before recording the team's result.`,
+  assignmentLanguageInstructions,
+  `Use ${delegateTool} when a worker can contribute specialized expertise, handle an independent part of the task, or provide independent verification. Handle straightforward work yourself when delegation would add no useful contribution.`,
+  "Delegate when the user explicitly asks for a worker or when the assignment requires a separate worker. If required delegation is blocked, try another suitable configured role when available and report the blocker if it remains. Wait for any workers you launched before reporting the result.",
 ].join("\n");
 const assignmentCompletionInstructions = [
   "BB automatically sends the result when an assignment finishes and reports blockers. Rely on these notifications for pending assignments. When there is no other work to do, tell the user what is pending and end the turn.",
-  `Use ${resultTool} with the returned thread ID only when you need to retrieve a result separately. When notifications arrive, continue the task and synthesize the outcome for the user.`,
+  `Use ${resultTool} with the returned assignment ID (or the thread ID if no separate ID was returned) only when you need to retrieve a result separately. When notifications arrive, continue the task and synthesize the outcome for the user.`,
 ].join("\n");
 
 const identitySchema = z.object({ id: z.uuid(), name: z.string() });
@@ -122,7 +128,7 @@ function agentExecution(role: AgentRole) {
 function orchestratorInstructions(team: AgentTeam, delegated: boolean) {
   return [
     `You are the orchestrator for ${JSON.stringify(team.name)}.`,
-    delegated ? "The team coordinator assigned this task to your Orchestrator team. Use your workers to carry out the assignment."
+    delegated ? "The team coordinator assigned this task to your Orchestrator team."
       : teamSelectionInstructions,
     teamDelegationInstructions,
     teamChatInstructions,
@@ -136,7 +142,7 @@ function orchestratorInstructions(team: AgentTeam, delegated: boolean) {
     })),
     "Your workers share the chat's workspace when it has one. Run independent assignments in parallel when useful. Run dependent tasks in order and avoid concurrent edits to the same files.",
     ...(delegated ? [
-      `You own a team assignment from the team coordinator. When your workers finish and you have verified the outcome, call ${teamResultTool} with the final team report before ending your turn. Include relevant changes, evidence, and unresolved blockers. While awaiting workers, report progress as pending.`,
+      `You own a team assignment from the team coordinator. After verifying the outcome and collecting any outstanding worker results, call ${teamResultTool} with the final team report before ending your turn. Include relevant changes, evidence, and unresolved blockers. While awaiting workers, report progress as pending.`,
     ] : []),
   ].join("\n");
 }
@@ -144,12 +150,14 @@ function orchestratorInstructions(team: AgentTeam, delegated: boolean) {
 function mainOrchestratorInstructions(orchestrator: AgentRole) {
   return [
     `You are the Orchestrator team coordinator ${JSON.stringify(orchestrator.name)}. The user selected this profile and requests use of its configured teams.`,
-    requiredDelegationInstructions,
+    "Before assigning a new task or sending a revision to a team, share a short plan with the user in the language of their request unless they ask for another language. Identify the goal, the work to assign, any dependencies, and how you will verify the result. Keep the plan proportional to the task. Continue with the existing plan when an assignment only sends a progress update or report.",
+    coordinatorDelegationInstructions,
     orchestrator.instructions,
-    `Use ${listTeamsTool} to find the teams available to this profile. Call ${delegateTeamTool} for at least one available team. Send the team lead an assignment with the goal, context, constraints, and expected result. The lead manages its own workers.`,
+    `Use ${listTeamsTool} to find the teams available to this profile. Call ${delegateTeamTool} for at least one available team when starting new work. Send the team lead an assignment with the goal, context, constraints, and expected result. Pass along any explicit request to involve a worker. The lead manages its own workers.`,
+    `For a clarification or revision to existing work, use ${followUpTeamTool} with the latest assignment ID. Set newRound to true only to start a new round after that assignment has been completed. Keep the newly returned assignment ID for reading its result and sending later revisions.`,
     "Launch independent teams in parallel where useful. Coordinate teams that share a checkout, give them distinct files when editing in parallel, and pass a completed team's evidence to the next team when work depends on it.",
     assignmentCompletionInstructions,
-    `Team leads can send progress updates while their workers are still running. Wait for the lead's final report, and use ${resultTool} with the returned team thread ID to verify the reported outcome before synthesizing results.`,
+    `Team leads can send progress updates while their workers are still running. Wait for the lead's final report, and use ${resultTool} with the returned assignment ID to verify the reported outcome before synthesizing results.`,
   ].join("\n");
 }
 
@@ -157,11 +165,13 @@ export async function registerAgentTeams(bb: BbPluginApi) {
   const { kv } = bb.storage;
   const { projects, threads } = bb.sdk;
   const conversation = createTeamChat(bb);
+  const teamRounds = createTeamRounds(bb);
   const assignmentThreads = createAssignmentThreads(bb);
   const switching = new Set<string>();
   const reserveFailureKey = (threadId: string) => `agent-reserve-failure:${threadId}`;
   const dispatching = new Map<string, number>();
   const completing = new Set<string>();
+  const sendingTeamFollowUp = new Set<string>();
   const changingProfiles = new Set<string>();
   const savedKey = await kv.get<string>(signingKeyName);
   const key = Buffer.from(savedKey ?? randomBytes(32).toString("hex"), "hex");
@@ -333,6 +343,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
 
   async function notifyParent(
     thread: WorkspaceThread, metadata: Metadata, author: string, kind: "result" | "error", report: string, source: string,
+    assignmentId = assignmentThreads.root(thread.id),
   ) {
     if (thread.parentNotifications !== "off" || !thread.parentThreadId ||
       !readAssignment(metadata, thread.projectId, thread.parentThreadId)?.managedNotifications) return;
@@ -348,7 +359,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       await threads.send({
         threadId: parentId, senderThreadId: thread.id, mode: "steer-if-supported",
         input: [{ type: "text", mentions: [], text:
-          `Assignment ${assignmentThreads.root(thread.id)} (${author}) ${kind === "result" ? "completed" : "failed"}. This is an update on the existing assignment.\n\n${report.slice(0, 12000)}` }],
+          `Assignment ${assignmentId} (${author}) ${kind === "result" ? "completed" : "failed"}. This is an update on the existing assignment.\n\n${report.slice(0, 12000)}` }],
       });
       await kv.set(key, true);
     } finally {
@@ -395,7 +406,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
           const existing = assignments
             .filter((assignment) => assignment.originKind !== "fork" && assignmentThreads.active(assignment.id) === assignment.id)
             .map((assignment) => JSON.stringify({
-              assignmentId: assignmentThreads.root(assignment.id),
+              assignmentId: teamRounds.latest(assignmentThreads.root(assignment.id))?.id ?? assignmentThreads.root(assignment.id),
               activeThreadId: assignment.id,
               title: assignment.title,
               status: assignment.status,
@@ -409,6 +420,11 @@ export async function registerAgentTeams(bb: BbPluginApi) {
             ].join("\n"),
           });
         }
+        const currentRound = pluginMetadata.agentTeam && teamRounds.latest(assignmentThreads.root(threadId));
+        if (currentRound) continuationInput.push({
+          type: "text", mentions: [], visibility: "agent-only",
+          text: `Continue team assignment ${currentRound.id}. Pass this ID as assignmentId when recording your report.`,
+        });
         signal.throwIfAborted();
         const child = await threads.spawn({
           ...next, projectId, environment: assignmentEnvironment(thread), permissionMode,
@@ -447,7 +463,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       }
       if (status === "failed") {
         await kv.set(reserveFailureKey(threadId), requestId);
-        await notifyParent(thread, metadata, author, "error", text, source);
+        await notifyParent(thread, metadata, author, "error", text, source,
+          worker ? undefined : teamRounds.latest(assignmentThreads.root(threadId))?.id);
       }
       return null;
     },
@@ -739,7 +756,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       // Codex keeps the native tools and instructions from thread creation on resume.
       // Keep that setup stable and resolve the selected profile on every request.
       return {
-        tools: [profileTool, listTeamsTool, delegateTeamTool, ...teamLeadTools],
+        tools: [profileTool, ...coordinatorTools, ...teamLeadTools],
         skills: [],
         instructions: switchableProfileInstructions,
       };
@@ -747,7 +764,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     const allowLaunch = origin.pluginId === bb.pluginId && origin.kind !== "fork";
     const orchestrator = readOrchestrator(pluginMetadata.agentOrchestrator, project.id, thread.id, allowLaunch);
     if (orchestrator !== null) {
-      return { tools: [listTeamsTool, delegateTeamTool, resultTool], skills: [], instructions: mainOrchestratorInstructions(orchestrator) };
+      return { tools: [...coordinatorTools, resultTool], skills: [], instructions: mainOrchestratorInstructions(orchestrator) };
     }
     const binding = teamBindingSchema.safeParse(pluginMetadata.agentTeam).data;
     const team = readBinding(binding, project.id, thread.id);
@@ -813,7 +830,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         ...(coordinator ? { coordinator } : {}),
       };
       return dispatchWorker(threadId, async () => {
-        if (completing.has(parentId) || await kv.get(teamResultKey(parentId)) !== undefined || completing.has(parentId)) {
+        const roundId = teamRounds.latest(parentId)?.id;
+        if (completing.has(parentId) || await kv.get(teamResultKey(roundId ?? parentId)) !== undefined || completing.has(parentId)) {
           throw new Error("This team assignment is completing or already complete.");
         }
         signal.throwIfAborted();
@@ -836,6 +854,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
             { type: "text", mentions: [], visibility: "agent-only", text: [
               `Your team role is ${JSON.stringify(worker.name)}.`,
               worker.instructions,
+              "Use the language of the assignment in your response unless the assignment specifies a different language.",
               "Report the outcome, any changes, and any blockers in your final response so the orchestrator can use it.",
             ].join("\n") },
           ],
@@ -910,7 +929,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         throw new Error("This worker assignment does not belong to this team chat.");
       }
       return dispatchWorker(threadId, async () => {
-        if (completing.has(parentId) || await kv.get(teamResultKey(parentId)) !== undefined || completing.has(parentId)) {
+        const roundId = teamRounds.latest(parentId)?.id;
+        if (completing.has(parentId) || await kv.get(teamResultKey(roundId ?? parentId)) !== undefined || completing.has(parentId)) {
           throw new Error("This team assignment is completing or already complete.");
         }
         const current = await projectThread(activeId, projectId, signal);
@@ -1002,16 +1022,85 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       conversation.add(leadRoom(child.id, projectId, team), {
         author: profile.name, kind: "task", text: task, threadId, recipient: team.orchestrator.name,
       });
-      return JSON.stringify({ threadId: child.id, team: team.name, status: child.status });
+      return JSON.stringify({ assignmentId: child.id, threadId: child.id, team: team.name, status: child.status });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: followUpTeamTool,
+    experimental_alwaysListed: true,
+    description: "Send a revision to the lead of an existing team assignment. For a completed assignment, set newRound to true to start a new round in the same chat.",
+    parameters: z.object({ assignmentId: threadIdSchema, task: agentPromptSchema, newRound: z.boolean().optional() }),
+    presentation: { label: { pending: "Sending team follow-up", completed: "Sent team follow-up" } },
+    async execute({ assignmentId, task, newRound = false }, { threadId, projectId, signal }) {
+      const { profile } = await mainOrchestrator(threadId, projectId, signal);
+      const round = teamRounds.get(assignmentId);
+      const rootId = round?.threadId ?? assignmentThreads.root(assignmentId);
+      if (sendingTeamFollowUp.has(rootId) || completing.has(rootId)) {
+        throw new Error("This team assignment is updating. Check its status before trying again.");
+      }
+      sendingTeamFollowUp.add(rootId);
+      try {
+        const leadId = assignmentThreads.active(rootId);
+        const [lead, metadata] = await Promise.all([
+          projectThread(leadId, projectId, signal), threads.getPluginMetadata({ threadId: leadId, signal }),
+        ]);
+        const team = readBinding(metadata.agentTeam, projectId, leadId);
+        if (!team || lead.originPluginId !== bb.pluginId || lead.originKind === "fork" ||
+            lead.parentThreadId !== assignmentThreads.root(threadId) ||
+            !isDelegatedTeam(metadata, projectId, lead.parentThreadId, team)) {
+          throw new Error("This team assignment does not belong to this coordinator chat.");
+        }
+        if (!profile.teamIds.includes(team.id)) throw new Error("This team is not available to the team coordinator.");
+        if (lead.archivedAt !== null || lead.deletedAt !== null) throw new Error("This team chat is archived or deleted.");
+        const latestId = teamRounds.latest(rootId)?.id ?? rootId;
+        if ((round?.id ?? rootId) !== latestId) {
+          throw new Error(`This assignment has a newer round. Use ${latestId} to continue.`);
+        }
+        const closed = await kv.get(teamResultKey(latestId)) !== undefined;
+        if (newRound !== closed) {
+          throw new Error(closed ? "This assignment is complete. Set newRound to true to start a new round."
+            : "This assignment is still open. Send a follow-up without starting a new round.");
+        }
+        if (await awaitingReserve(lead, metadata) || assignmentThreads.active(rootId) !== leadId) {
+          throw new Error("The team lead is switching models. Check the assignment before sending a follow-up.");
+        }
+        if (newRound && ((lead.status !== "idle" && lead.status !== "error") || lead.queuedMessageCount > 0)) {
+          throw new Error("Wait for the team lead's current turn to finish before starting a new round.");
+        }
+        signal.throwIfAborted();
+        const nextId = newRound ? teamRounds.create(rootId) : latestId;
+        let delivery;
+        try {
+          delivery = await threads.send({
+            threadId: leadId, senderThreadId: threadId, mode: "auto",
+            input: [{ type: "text", mentions: [], text: task }, {
+              type: "text", mentions: [], visibility: "agent-only",
+              text: `Continue Orchestrator assignment ${nextId}. Use workers when they add expertise, handle independent work, provide independent verification, or are explicitly required. ${newRound
+                ? "This is a new round following a completed assignment. Use the existing chat context and pass this assignment ID as assignmentId when recording your new report."
+                : "This is a follow-up to the current assignment. Incorporate it before recording the report."}`,
+            }],
+          });
+        } catch (error) {
+          if (newRound) teamRounds.delete(nextId);
+          throw error;
+        }
+        conversation.add(leadRoom(leadId, projectId, team), {
+          author: profile.name, kind: "task", text: task, threadId, recipient: team.orchestrator.name,
+        });
+        return JSON.stringify({ assignmentId: nextId, threadId: rootId, activeThreadId: leadId, delivery: delivery.delivery });
+      } finally {
+        sendingTeamFollowUp.delete(rootId);
+      }
     },
   });
 
   bb.agents.registerTool({
     name: teamResultTool,
-    description: "Record a team assignment's final result for the team coordinator after all worker assignments finish.",
-    parameters: z.object({ result: z.string().trim().min(1).max(12000) }),
+    description: "Record a verified final result for the team coordinator after any worker assignments have finished.",
+    parameters: z.object({ result: z.string().trim().min(1).max(12000), assignmentId: threadIdSchema.optional() }),
     presentation: { label: { pending: "Recording team result", completed: "Recorded team result" } },
-    async execute({ result }, { threadId, projectId, signal }) {
+    async execute({ result, assignmentId: expectedId }, { threadId, projectId, signal }) {
       assertActiveAssignment(threadId);
       const [thread, metadata] = await Promise.all([
         projectThread(threadId, projectId, signal), threads.getPluginMetadata({ threadId, signal }),
@@ -1021,23 +1110,35 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       if (team === null || !isDelegatedTeam(metadata, projectId, thread.parentThreadId, team)) {
         throw new Error("Only the lead of a delegated team can complete its assignment.");
       }
-      if (dispatching.has(assignmentId) || await hasUnfinishedAssignments(threadId, projectId, signal) || dispatching.has(assignmentId)) {
-        throw new Error("The team still has unfinished worker assignments.");
-      }
       signal.throwIfAborted();
-      if (completing.has(assignmentId)) throw new Error("This team result is already being recorded.");
+      if (completing.has(assignmentId) || sendingTeamFollowUp.has(assignmentId)) {
+        throw new Error("This team assignment is updating. Try recording its result after the update.");
+      }
       completing.add(assignmentId);
+      const round = teamRounds.latest(assignmentId);
       try {
-        const previous = await kv.get<string>(teamResultKey(assignmentId));
+        if (dispatching.has(assignmentId) || await hasUnfinishedAssignments(threadId, projectId, signal)) {
+          throw new Error("The team still has unfinished worker assignments.");
+        }
+        const roundId = round?.id ?? assignmentId;
+        if ((round || expectedId !== undefined) && expectedId !== roundId) {
+          throw new Error(`Pass assignmentId ${roundId} to record the result for this assignment.`);
+        }
+        const previous = await kv.get<string>(teamResultKey(roundId));
+        const activeLead = await projectThread(threadId, projectId, signal);
+        assertActiveAssignment(threadId);
+        if (activeLead.queuedMessageCount > 0) throw new Error("The team lead still has queued work to process.");
         if (previous !== undefined && previous !== result) throw new Error("This team assignment is already complete.");
-        if (previous === undefined) await kv.set(teamResultKey(assignmentId), result);
+        if (previous === undefined) await kv.set(teamResultKey(roundId), result);
         conversation.add(leadRoom(threadId, projectId, team), {
-          author: team.orchestrator.name, kind: "result", text: result, threadId, source: "team-final",
+          author: team.orchestrator.name, kind: "result", text: result, threadId, source: round ? "team-final:" + roundId : "team-final",
         });
       } finally {
         completing.delete(assignmentId);
       }
-      return "Team result recorded. End the turn with a final report for the team coordinator.";
+      if (round) await notifyParent(thread, metadata, team.orchestrator.name, "result", result, `team-result:${round.id}`, round.id);
+      return round ? `Team result recorded for ${round.id}. Include this assignment ID in the final report for the team coordinator.`
+        : "Team result recorded. End the turn with a final report for the team coordinator.";
     },
   });
 
@@ -1050,28 +1151,32 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       const team = await chatTeam(threadId, projectId, signal);
       const main = team === null && (await boundOrchestrator(threadId, projectId, signal)).orchestrator !== null;
       if (team === null && !main) throw new Error("This thread has no Orchestrator team or team coordinator.");
-      const activeId = assignmentThreads.active(assignmentId);
+      const round = main ? teamRounds.get(assignmentId) : undefined;
+      const activeId = assignmentThreads.active(round?.threadId ?? assignmentId);
       const child = await threads.get({ threadId: activeId, signal });
       if (child.parentThreadId !== assignmentThreads.root(threadId) || child.projectId !== projectId || child.originPluginId !== bb.pluginId) {
         throw new Error("This assignment does not belong to the current chat.");
       }
-      const pending = { threadId: assignmentThreads.root(child.id), status: "pending", result: null, truncated: false };
-      if (await awaitingReserve(child)) return JSON.stringify(pending);
+      const rootId = assignmentThreads.root(child.id);
+      const identity = { threadId: rootId, ...(round ? { assignmentId: round.id } : {}) };
+      const pending = { ...identity, status: "pending", result: null, truncated: false };
       if (main) {
-        const result = await kv.get<string>(teamResultKey(assignmentThreads.root(assignmentId)));
-        if (result !== undefined) return JSON.stringify({ threadId: assignmentThreads.root(child.id), status: "completed", result, truncated: false });
+        const result = await kv.get<string>(teamResultKey(round?.id ?? rootId));
+        if (result !== undefined) return JSON.stringify({ ...identity, status: "completed", result, truncated: false });
         if (child.status === "idle") return JSON.stringify(pending);
-      } else if (child.status === "idle" || child.status === "error") {
+      }
+      if (await awaitingReserve(child)) return JSON.stringify(pending);
+      if (!main && (child.status === "idle" || child.status === "error")) {
         const [assignment] = await threads.list({
           projectId, parentThreadId: assignmentThreads.root(threadId), threadIds: [activeId], includeHidden: true, limit: 1, signal,
         });
         if (assignment?.id === activeId && assignment.queuedWork === "waiting") return JSON.stringify(pending);
       }
-      const output = child.status === "idle" || child.status === "error"
+      const output = !round && (child.status === "idle" || child.status === "error")
         ? (await threads.output({ threadId: activeId, signal })).output
         : null;
       return JSON.stringify({
-        threadId: assignmentId,
+        ...(main ? identity : { threadId: assignmentId }),
         status: child.status,
         result: output?.slice(0, 12000) ?? null,
         truncated: output !== null && output.length > 12000,
@@ -1139,16 +1244,48 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     return { ...binding, signature: sign(binding).toString("hex") };
   }
 
-  bb.experimental_hooks.on("message.dispatch", async ({ experimental_submission, thread, project, initiator, attempt }) => {
-    if (experimental_submission?.pluginId !== bb.pluginId) return { action: "proceed" };
-    const selection = agentComposerSubmission.safeParse(experimental_submission.data);
-    if (!selection.success || selection.data.projectId !== project.id) {
-      return { action: "reject", message: "Select an Orchestrator profile for the current project." };
+  bb.ui.registerMentionProvider({
+    id: draftProfileProvider,
+    label: "Orchestrator profile",
+    search: () => [],
+    resolve: () => ({ context: "This pill identifies the selected Orchestrator profile. It is not part of the task." }),
+  });
+
+  bb.experimental_hooks.on("message.dispatch", async ({ experimental_submission, thread, project, initiator, attempt, input }) => {
+    const explicit = experimental_submission?.pluginId === bb.pluginId;
+    const initialRequest = thread.status === "pending" && thread.parentThreadId === null &&
+      initiator === "user" && attempt === "start-turn";
+    if (!initialRequest) return explicit
+      ? { action: "reject", message: "Use this profile action when creating a new thread." }
+      : { action: "proceed" };
+
+    const prefix = draftProfileProvider + ":";
+    const draftItems = new Set<string>();
+    let hasPrompt = false;
+    for (const block of input.blocks) {
+      if ("visibility" in block && block.visibility === "agent-only") continue;
+      if (block.type !== "text") {
+        hasPrompt = true;
+        continue;
+      }
+      let text = block.text;
+      for (const mention of [...block.mentions].sort((a, b) => b.start - a.start)) {
+        const { resource } = mention;
+        if (resource.kind !== "plugin" || resource.pluginId !== bb.pluginId || !resource.itemId.startsWith(prefix)) continue;
+        draftItems.add(resource.itemId.slice(prefix.length));
+        text = text.slice(0, mention.start) + text.slice(mention.end);
+      }
+      hasPrompt ||= text.trim().length > 0;
     }
-    if (thread.status !== "pending" || thread.parentThreadId !== null || initiator !== "user" || attempt !== "start-turn") {
-      return { action: "reject", message: "Use this profile action when creating a new thread." };
+    if (!explicit && draftItems.size === 0) return { action: "proceed" };
+    const selection = explicit
+      ? agentComposerSubmission.safeParse(experimental_submission.data).data
+      : draftItems.size === 1 ? readDraftProfileItem([...draftItems][0]) : null;
+    if (!selection || selection.projectId !== project.id) {
+      return { action: "reject", message: "Select one Orchestrator profile for the current project." };
     }
-    const { profile } = selection.data;
+    if (!explicit && !hasPrompt) return { action: "reject", message: "Write a message to start the chat." };
+    const { profile } = selection;
     const projectId = project.id;
     const threadId = thread.id;
     try {
@@ -1353,6 +1490,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       assignmentThreads.active(thread.id) !== thread.id) return;
     const metadata = await threads.getPluginMetadata({ threadId: thread.id });
     const worker = workerMembership(thread, metadata);
+    const rootId = assignmentThreads.root(thread.id);
+    const roundId = worker ? rootId : teamRounds.latest(rootId)?.id ?? rootId;
     if (outcome === "failed" && thread.failedTurn && routeFor(thread, metadata) !== null && await reserveAvailable(bb)) return;
     if (!worker && thread.parentNotifications !== "off") return;
     const lead = await threads.get({ threadId: assignmentThreads.active(thread.parentThreadId) });
@@ -1362,7 +1501,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       const detail = outcome === "archived" ? "The assignment thread was archived." : "A queued assignment request was cancelled.";
       const source = outcome === "archived" ? `archived:${thread.id}:${thread.archivedAt}` : `cancelled:${thread.id}:${event.entry.id}`;
       if (worker) conversation.add(worker.room, { author: worker.author, kind: "error", threadId: thread.id, text: detail, source });
-      await notifyParent(thread, metadata, worker?.author ?? thread.title ?? "Team lead", "error", detail, source);
+      await notifyParent(thread, metadata, worker?.author ?? thread.title ?? "Team lead", "error", detail, source, roundId);
       return;
     }
 
@@ -1372,8 +1511,19 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     const source = `${outcome}:${thread.id}:${terminal?.seq ?? thread.updatedAt}`;
     const kind = outcome === "failed" ? "error" : "result";
     if (worker) conversation.add(worker.room, { author: worker.author, kind, text: text.slice(0, 24000), threadId: thread.id, source });
-    const report = worker || kind === "error" ? text : await kv.get<string>(teamResultKey(assignmentThreads.root(thread.id)));
-    if (report !== undefined) await notifyParent(thread, metadata, worker?.author ?? thread.title ?? "Team lead", kind, report, source);
+
+    if (worker) {
+      await notifyParent(thread, metadata, worker.author, kind, text, source);
+    } else if (kind === "result") {
+      // New rounds notify at commit time, so delayed settled events cannot deliver a later round's report.
+      const report = await kv.get<string>(teamResultKey(rootId));
+      if (report !== undefined) await notifyParent(thread, metadata, thread.title ?? "Team lead", kind, report, `team-result:${rootId}`);
+    } else {
+      const current = await threads.get({ threadId: thread.id });
+      if (current.failedTurn?.turnRequestId === thread.failedTurn?.turnRequestId && current.status === "error") {
+        await notifyParent(thread, metadata, thread.title ?? "Team lead", kind, text, source, roundId);
+      }
+    }
   });
 
   for (const event of ["thread.active", "thread.idle", "thread.failed"] as const) {
@@ -1382,7 +1532,10 @@ export async function registerAgentTeams(bb: BbPluginApi) {
 
   bb.experimental_hooks.on("thread.delete_finalize", async ({ threadId }) => {
     conversation.delete(threadId);
-    await Promise.all([kv.delete(chatKey(threadId)), kv.delete(teamResultKey(threadId))]);
+    await Promise.all([kv.delete(chatKey(threadId)), kv.delete(teamResultKey(threadId)), ...teamRounds.forThread(threadId).map(async ({ id }) => {
+      await kv.delete(teamResultKey(id));
+      teamRounds.delete(id);
+    })]);
     return { action: "proceed" };
   });
 

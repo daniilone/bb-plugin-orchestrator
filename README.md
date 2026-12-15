@@ -2,17 +2,26 @@
 
 Orchestrator is a standalone BB plugin for agent teams, coordinators, and
 delegation. It adds **Orchestrator** and **Team chat** to ordinary BB threads.
-Open **Orchestrator** in BB to manage global and project profiles. On the standard
-**New thread** screen, choose a profile under **Orchestrator**, write a prompt, and click
-**Start with profile**. In an existing thread, the **Orchestrator** button beside
-the microphone opens a picker with **Orchestrators** and **Teams** tabs.
-Use **Global profiles** to include or hide the global library, and the info icon
-to review a profile's details. **Active** pauses or resumes the selected
-profile without clearing the selection.
+Open **Orchestrator** in BB to manage global and project profiles.
+In new and existing threads, click **Orchestrator** beside the microphone to open
+the **Orchestrators** and **Teams** tabs. To start a new thread with a profile,
+select a profile and send your first message with the send button or Enter. The selected profile appears in the draft and is applied before the first turn.
+Use **Show global profiles** to include or hide the global library, and the info icon
+to review a profile's details. Click the active profile again or turn off
+**Active** to clear the selection from the thread.
 
 Teams consist of a lead and workers with their own models and instructions.
-Coordinators delegate to configured teams. Global profiles are available across
-projects. Project profiles are scoped to their project.
+Coordinators share a short plan before assigning work or sending a revision to a
+team. Leads handle straightforward tasks directly and delegate when workers can
+contribute specialized expertise, handle independent work, provide a separate
+check, or fulfill an explicit request for a worker. Global profiles are available
+across projects. Project profiles are scoped to their project.
+
+Coordinators can use `orchestrator_follow_up_team` with the latest assignment ID
+to send a revision to the same team lead. Use `newRound: true` after the lead
+finishes a completed assignment. The new round stays in the same team chat and
+has its own assignment ID for reading its status and report. Earlier reports
+remain available under their original IDs. Use a new delegation for unrelated work.
 
 Project Workspace can use Orchestrator when both plugins are installed. Its
 profile editor, composer, badges and team chat use the same profiles and state

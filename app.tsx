@@ -3,16 +3,14 @@ import {
   definePluginApp,
   experimental_NewThreadComposer as NewThreadComposer,
   useBbNavigate,
-  useComposer,
   useRpc,
   useSdk,
   type NewThreadRequest,
 } from "@get-bb/plugin-sdk/app";
 import { ProjectAgents } from "./components/project-agents";
 import { Button } from "./components/ui/button";
-import { Icon } from "./components/ui/icon";
 import { OrchestratorDetailsDialog, OrchestratorProfileMenu, ThreadOrchestratorButton, orchestratorIcon, orchestratorPopupId } from "./components/thread-orchestrator";
-import { NewThreadProfilePicker, profileOptions, selectedOrchestratorId, useAgentTeams, useMainOrchestrators } from "./components/thread-team";
+import { NewThreadProfilePicker, selectedOrchestratorId, useAgentTeams, useMainOrchestrators } from "./components/thread-team";
 import { errorMessage } from "./components/utils";
 import { agentThreadLaunchRpc } from "./lib/agent-thread-launch";
 const panelPath = "orchestrator";
@@ -96,78 +94,6 @@ function AgentComposer({ projectId }: { projectId?: string }) {
   );
 }
 
-function NewThreadOrchestrator() {
-  const { scope, key } = useComposer();
-  return scope.kind === "new-thread" && scope.projectId
-    ? <ComposeProfile key={`${key}:${scope.projectId}`} projectId={scope.projectId} />
-    : null;
-}
-
-function ComposeProfile({ projectId }: { projectId: string }) {
-  const composer = useComposer();
-  const navigate = useBbNavigate();
-  const { teams, error: teamsError, reload: reloadTeams } = useAgentTeams(projectId);
-  const { orchestrators, error: orchestratorsError, reload: reloadOrchestrators } = useMainOrchestrators(projectId);
-  const [selection, setSelection] = useState("");
-  const [error, setError] = useState<string>();
-  const groups = profileOptions(teams ?? [], orchestrators ?? []);
-  const selected = groups.some(({ options }) => options.some(({ id, disabled }) => id === selection && !disabled));
-  const catalogError = teamsError || orchestratorsError;
-  const loading = !teams || !orchestrators;
-
-  async function start() {
-    setError(undefined);
-    const coordinatorId = selectedOrchestratorId(selection);
-    try {
-      await composer.submit({
-        experimental_data: {
-          projectId,
-          profile: coordinatorId ? { kind: "orchestrator", id: coordinatorId } : { kind: "team", id: selection },
-        },
-      });
-    } catch (cause) {
-      setError(errorMessage(cause));
-    }
-  }
-
-  return (
-    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border bg-card px-3 py-2">
-      <label className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium">
-        <Icon name={orchestratorIcon} className="size-4 shrink-0 text-muted-foreground" />
-        Orchestrator
-        <select className="min-w-0 max-w-full rounded-md border border-input bg-background px-2 py-1 text-sm"
-          value={selection} disabled={loading || Boolean(catalogError) || composer.isSubmitting}
-          onChange={({ target }) => { setSelection(target.value); setError(undefined); }}>
-          <option value="">{loading && !catalogError ? "Loading profiles…" : "No profile"}</option>
-          {groups.filter(({ options }) => options.length > 0).map(({ label, options }) => (
-            <optgroup key={label} label={label}>
-              {options.map(({ id, name, disabled }) => (
-                <option key={id} value={id} disabled={disabled}>{name}{disabled ? " (No available teams)" : ""}</option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-      </label>
-      {selection ? (
-        <Button type="button" size="sm" disabled={!selected || loading || Boolean(catalogError) || composer.isSubmittingBlocked || composer.isSubmitting}
-          title={composer.submittingBlockedReason ?? undefined} onClick={() => void start()}>
-          {composer.isSubmitting ? "Starting…" : "Start with profile"}
-        </Button>
-      ) : (
-        <Button type="button" size="sm" variant="ghost"
-          onClick={() => navigate.toPluginPanel(panelPath, { subPath: `project/${projectId}` })}>Manage profiles</Button>
-      )}
-      {catalogError || error ? (
-        <div className="flex w-full items-center gap-2 text-xs text-destructive" role="alert">
-          {catalogError || error}
-          {catalogError ? <Button type="button" size="sm" variant="ghost"
-            onClick={() => { reloadTeams(); reloadOrchestrators(); }}>Retry</Button> : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 export default definePluginApp((app) => {
   app.slots.navPanel({ id: "orchestrator", title: "Orchestrator", icon: orchestratorIcon, path: panelPath, component: OrchestratorPage });
   app.composer.customize({
@@ -181,10 +107,6 @@ export default definePluginApp((app) => {
   });
   app.composer.customize({
     id: "new-thread", scopes: ["new-thread"],
-    banners: [{ id: "choose-profile", chrome: "bare", component: NewThreadOrchestrator }],
-  });
-  app.slots.experimental_newThreadPanelAction({
-    id: "agent-profile", title: "New agent thread", icon: orchestratorIcon, component: () => null,
-    run: ({ projectId, navigate }) => navigate.toPluginPanel(panelPath, { subPath: projectId ? `new/${projectId}` : "new" }),
+    actions: [{ id: "open-orchestrator", component: ThreadOrchestratorButton }],
   });
 });

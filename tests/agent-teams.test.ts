@@ -12,6 +12,7 @@ const childId = "thr_reviewer";
 const pluginId = "orchestrator";
 const context = { projectId, threadId: rootId };
 const delegate = "orchestrator_delegate";
+const followUpTeam = "orchestrator_follow_up_team";
 const assignmentResult = "orchestrator_assignment_result";
 const availableTeams = "orchestrator_available_teams";
 const delegateTeam = "orchestrator_delegate_team";
@@ -114,7 +115,20 @@ describe("Orchestrator agent teams", () => {
       await expect(dispatch("drafts", projectId)).resolves.toEqual({ action: "proceed" });
       await expect(dispatch(pluginId, "proj_other")).resolves.toMatchObject({ action: "reject" });
       expect(metadata.has(rootId)).toBe(false);
-      await expect(dispatch(pluginId, projectId)).resolves.toEqual({ action: "proceed" });
+      const label = "Review team";
+      const draftDispatch = (project: string, text: string) => {
+        const start = text.length - label.length;
+        return decide(makeMessageDispatchHookContext({
+          ...initial, input: { text, blocks: [{ type: "text", text, mentions: [{
+            start, end: text.length, resource: {
+              kind: "plugin", pluginId, itemId: `draft-profile:${project}/team/${team.id}`, label,
+            },
+          }] }] },
+        }));
+      };
+      await expect(draftDispatch(projectId, label)).resolves.toMatchObject({ action: "reject" });
+      await expect(draftDispatch("proj_other", "Проверь изменения " + label)).resolves.toMatchObject({ action: "reject" });
+      await expect(draftDispatch(projectId, "Проверь изменения " + label)).resolves.toEqual({ action: "proceed" });
       await expect(harness.behavior.callRpc("agent_thread_get", context)).resolves.toEqual({ id: team.id, name: team.name });
       const configuration = await harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({
         origin: { kind: null, pluginId: null },
@@ -278,9 +292,10 @@ describe("Orchestrator agent teams", () => {
       metadata.set(rootId, { agentOrchestrator: binding } as PluginAgentConfigurationContext["pluginMetadata"]);
       expect(await callRpc("agent_thread_get", context)).toEqual({ id: profile.id, name: profile.name, kind: "orchestrator" });
       const rootConfig = await configure(rootId);
-      expect(rootConfig.tools.map(({ name }) => name)).toEqual([availableTeams, delegateTeam, assignmentResult]);
+      expect(rootConfig.tools.map(({ name }) => name)).toEqual([availableTeams, delegateTeam, followUpTeam, assignmentResult]);
+      expect(rootConfig.instructions).toContain("Before assigning a new task or sending a revision to a team, share a short plan");
       expect(rootConfig.instructions).toContain("For every new user request, including short questions and small changes");
-      expect(rootConfig.instructions).toContain(`Call ${delegateTeam} for at least one available team.`);
+      expect(rootConfig.instructions).toContain(`Call ${delegateTeam} for at least one available team when starting new work.`);
       expect(JSON.parse(String(await callAgentTool(availableTeams, {}, context))).teams.map(({ id }: { id: string }) => id))
         .toEqual([build.id, review.id]);
       await expect(callAgentTool(delegateTeam, { teamId: other.id, task: "Work." }, context)).rejects.toThrow(/not available/);
@@ -294,7 +309,7 @@ describe("Orchestrator agent teams", () => {
       })));
       for (const [args] of harness.sdk.callsTo("threads.spawn")) expect(args).not.toHaveProperty("title");
       const leadConfig = await configure(buildChat.threadId);
-      expect(leadConfig.instructions).toContain("delegate to a worker before recording the team's result");
+      expect(leadConfig.instructions).toContain("Handle straightforward work yourself");
       expect(leadConfig.tools.map(({ name }) => name).sort())
         .toEqual([...leadTools, completeTeam].sort());
       const buildContext = { projectId, threadId: buildChat.threadId };
@@ -430,11 +445,44 @@ describe("Orchestrator agent teams", () => {
       await expect(callRpc("agent_team_chat", { ...buildContext, limit: 1 })).resolves.toMatchObject({
         messages: [{ kind: "result", author: build.orchestrator.name, text: "Export is ready." }],
       });
-      await callAgentTool(completeTeam, { result: "Access rules verified." }, { projectId, threadId: reviewChat.threadId });
+      await callAgentTool(completeTeam, { result: "Access rules verified." }, reviewContext);
       for (const [threadId, result] of [[buildChat.threadId, "Export is ready."], [reviewChat.threadId, "Access rules verified."]]) {
         expect(JSON.parse(String(await callAgentTool(assignmentResult, { assignmentId: threadId }, context))))
           .toMatchObject({ status: "completed", result });
       }
+
+      const initialAssignment = { assignmentId: buildChat.threadId, task: "Уточни формат экспорта." };
+      await expect(callAgentTool(followUpTeam, initialAssignment, context)).rejects.toThrow(/complete/);
+      const attempts = await Promise.allSettled([
+        callAgentTool(followUpTeam, { ...initialAssignment, newRound: true }, context),
+        callAgentTool(followUpTeam, { ...initialAssignment, newRound: true }, context),
+      ]);
+      const [created, duplicate] = attempts.sort((a, b) => a.status.localeCompare(b.status));
+      expect(duplicate.status).toBe("rejected");
+      expect(created.status).toBe("fulfilled");
+      const round = JSON.parse(String(created.status === "fulfilled" ? created.value : undefined));
+      expect(round).toMatchObject({ threadId: buildChat.threadId, delivery: "sent" });
+      expect(round.assignmentId).not.toBe(buildChat.threadId);
+      const resultFor = async (assignmentId: string) =>
+        JSON.parse(String(await callAgentTool(assignmentResult, { assignmentId }, context)));
+      expect(await resultFor(buildChat.threadId)).toMatchObject({ status: "completed", result: "Export is ready." });
+      expect(await resultFor(round.assignmentId)).toMatchObject({ status: "pending", result: null });
+      await expect(callAgentTool(followUpTeam, initialAssignment, context)).rejects.toThrow(/newer round/);
+      const followUpRound = { assignmentId: round.assignmentId, task: "Добавь пример." };
+      await expect(callAgentTool(followUpTeam, { ...followUpRound, newRound: true }, context)).rejects.toThrow(/still open/);
+      await expect(callAgentTool(followUpTeam, followUpRound, context)).resolves.toContain(round.assignmentId);
+      const finalRoundReport = { assignmentId: round.assignmentId, result: "Формат обновлён." };
+      await expect(callAgentTool(completeTeam, { ...finalRoundReport, assignmentId: buildChat.threadId }, buildContext)).rejects.toThrow(/Pass assignmentId/);
+      await callAgentTool(completeTeam, finalRoundReport, buildContext);
+      expect(await resultFor(round.assignmentId)).toMatchObject({ status: "completed", result: "Формат обновлён." });
+      expect(await resultFor(buildChat.threadId)).toMatchObject({ status: "completed", result: "Export is ready." });
+      expect(harness.sdk.callsTo("threads.send")).toContainEqual([expect.objectContaining({
+        threadId: buildChat.threadId, senderThreadId: rootId,
+        input: expect.arrayContaining([expect.objectContaining({ text: followUpRound.task })]),
+      })]);
+      const updatedChat = agentTeamRpc.agent_team_chat.output.parse(await callRpc("agent_team_chat", buildContext));
+      expect(updatedChat?.messages.filter(({ kind }) => kind === "result").map(({ text }) => text))
+        .toEqual(expect.arrayContaining(["Export is ready.", "Формат обновлён."]));
 
       await callRpc("agent_orchestrators_save", { projectId, orchestrator: { ...profile, teamIds: [build.id] } });
       await expect(callAgentTool(delegateTeam, { teamId: review.id, task: "Review again." }, context)).rejects.toThrow(/not available/);
@@ -467,10 +515,9 @@ describe("Orchestrator agent teams", () => {
         pluginMetadata: { agentTeam },
       }));
       expect(config.tools.map(({ name }) => name).sort()).toEqual([...leadTools].sort());
-      expect(config.instructions).toContain("Treat that selection as an explicit request to use its subagents.");
-      expect(config.instructions).toContain("For every new user request, including short questions and small changes");
-      expect(config.instructions).toContain(`Use ${delegate} to assign the work to at least one worker`);
-      expect(config.instructions).toContain("If delegation is still blocked, tell the user why and leave the request pending.");
+      expect(config.instructions).toContain("You can use its configured workers as needed.");
+      expect(config.instructions).toContain(`Use ${delegate} when a worker can contribute specialized expertise`);
+      expect(config.instructions).toContain("Delegate when the user explicitly asks for a worker");
       expect(config.instructions).toContain(reviewer.id);
       expect((await resolveAgentConfiguration(makePluginAgentConfigurationContext())).tools).toEqual([]);
 
@@ -539,7 +586,7 @@ describe("Orchestrator agent teams", () => {
       await callRpc("agent_thread_set", { ...context, teamId: first.id });
       const firstConfig = await configuration();
       expect(firstConfig.instructions).toContain(first.workers[0].id);
-      expect(firstConfig.instructions).toContain("For every new user request");
+      expect(firstConfig.instructions).toContain("Handle straightforward work yourself");
       expect(await callRpc("agent_thread_set", { ...context, teamId: second.id })).toEqual({ id: second.id, name: second.name });
       expect((await configuration()).instructions).toContain(second.workers[0].id);
       expect(await callRpc("agent_thread_set", { ...context, teamId: null })).toBeNull();
@@ -571,7 +618,7 @@ describe("Orchestrator agent teams", () => {
 
     try {
       const initial = await configuration();
-      expect(initial.tools.map(({ name }) => name).sort()).toEqual([profileTool, availableTeams, delegateTeam, ...leadTools].sort());
+      expect(initial.tools.map(({ name }) => name).sort()).toEqual([profileTool, availableTeams, delegateTeam, followUpTeam, ...leadTools].sort());
       expect(initial.instructions).toContain(profileTool);
       await callRpc("agent_teams_save", { projectId, team: first });
       await callRpc("agent_teams_save", { projectId, team: second });
@@ -655,7 +702,7 @@ describe("Orchestrator agent teams", () => {
       }));
       expect(config.instructions?.length).toBeLessThan(32768);
       expect(config.instructions).toContain("Rely on these notifications for pending assignments.");
-      expect(config.instructions).toContain(`Use ${assignmentResult} with the returned thread ID only when you need to retrieve a result separately.`);
+      expect(config.instructions).toContain(`Use ${assignmentResult} with the returned assignment ID (or the thread ID if no separate ID was returned) only when you need to retrieve a result separately.`);
       for (const worker of team.workers) expect(config.instructions).toContain(worker.id);
       expect(config.instructions).toContain("Review assigned files.");
       expect(config.instructions).not.toContain(JSON.stringify(fullInstructions));
@@ -814,6 +861,22 @@ describe("Reserve Provider integration", () => {
       await expect(callAgentTool(completeTeam, { result: "Team complete." }, newLead)).resolves.toContain("Team result recorded");
       expect(JSON.parse(String(await callAgentTool(assignmentResult, { assignmentId: app.lead.threadId }, context))))
         .toMatchObject({ status: "completed", result: "Team complete." });
+
+      const activeLead = app.started.get(replacement.id)!;
+      activeLead.status = "idle";
+      const round = JSON.parse(String(await callAgentTool(followUpTeam, {
+        assignmentId: app.lead.threadId, task: "Уточни проверку.", newRound: true,
+      }, context)));
+      expect(round).toMatchObject({ threadId: app.lead.threadId, activeThreadId: replacement.id });
+      await callAgentTool(followUp, { assignmentId: app.worker.threadId, task: "Проверь уточнение." }, newLead);
+      await callAgentTool(completeTeam, { assignmentId: round.assignmentId, result: "Уточнение проверено." }, newLead);
+      for (let count = 0; count < 2; count++) {
+        await emitThreadEvent("experimental_thread.settled", { thread: activeLead, outcome: "completed", lastAssistantText: "Team complete." });
+      }
+      const roundNotices = app.send.mock.calls.filter(([args]) =>
+        args.threadId === rootId && JSON.stringify(args.input).includes(`Assignment ${round.assignmentId}`));
+      expect(roundNotices).toHaveLength(1);
+      expect(JSON.stringify(roundNotices[0])).toContain("Уточнение проверено.");
     } finally {
       await app.harness.lifecycle.dispose();
     }

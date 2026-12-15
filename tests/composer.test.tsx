@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { fireEvent, waitFor, within } from "@testing-library/react";
+import type { PluginBrowserBbSdk } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { expect, it } from "vitest";
 import { agentTeamRpc } from "../lib/agent-team-contract";
@@ -28,39 +29,57 @@ const profileReadContract = {
   agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
 };
 
-it("submits the native draft with the profile chosen for the current project", async () => {
+it("attaches the selected profile to the native draft for its current project", async () => {
   const app = await loadApp();
-  const banner = app.composerCustomizations.find(({ scopes }) => scopes?.includes("new-thread"))!.banners![0];
-  const slot = renderSlot<Record<string, never>, typeof profileReadContract>(banner, {}, {
+  const draft = app.composerCustomizations.find(({ scopes }) => scopes?.includes("new-thread"))!;
+  expect(draft.banners).toBeUndefined();
+  const slot = renderSlot<Record<string, never>, typeof profileReadContract>(draft.actions![0], {}, {
     experimental_rpcContract: profileReadContract,
     context: { projectId },
     composer: { text: "Review the changes" },
+    sdk: { plugins: { list: async () => ({ plugins: [] }) } },
     rpc: {
       agent_teams_list: ({ projectId: requestedProject }) => requestedProject === projectId ? [reviewTeam] : [],
       agent_orchestrators_list: () => [],
     },
   });
   try {
-    await slot.findByRole("option", { name: "Review team" });
-    const picker = slot.getByRole("combobox", { name: "Orchestrator" });
-    fireEvent.change(picker, { target: { value: teamId } });
-    fireEvent.click(slot.getByRole("button", { name: "Start with profile" }));
-    expect(slot.inspection.composer.submits).toEqual([{
-      experimental_data: { projectId, profile: { kind: "team", id: teamId } },
+    const button = slot.getByRole("button", { name: "Orchestrator" });
+    expect(slot.queryByRole("combobox")).toBeNull();
+    fireEvent.click(button);
+    fireEvent.click(slot.getByRole("tab", { name: "Teams" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Details for Review team" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Select profile" }));
+    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+    expect(slot.inspection.composer.submits).toEqual([]);
+    fireEvent.click(slot.getByRole("button", { name: "Orchestrator: Review team" }));
+    await slot.findByRole("button", { name: "Review team" });
+    expect(slot.queryByRole("button", { name: "Start with profile" })).toBeNull();
+    expect(slot.inspection.composer.draft.mentions).toMatchObject([{
+      kind: "plugin", provider: "draft-profile", id: `${projectId}/team/${teamId}`, label: "Review team",
     }]);
+    expect(slot.inspection.composer.draft.text).toContain("Review the changes");
     await slot.behavior.setComposerScope({ kind: "new-thread", projectId: "proj_other" });
-    await waitFor(() => expect(slot.queryByRole("button", { name: "Start with profile" })).toBeNull());
+    expect(slot.getByRole("button", { name: "Orchestrator" }).getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => expect(slot.inspection.composer.draft.mentions).toEqual([]));
+    expect(slot.inspection.composer.draft.text).toBe("Review the changes");
+    fireEvent.click(slot.getByRole("button", { name: "Orchestrator" }));
+    const settings = slot.getByRole("button", { name: "Manage profiles" }) as HTMLButtonElement;
+    await waitFor(() => expect(settings.disabled).toBe(false));
+    fireEvent.click(settings);
+    expect(slot.inspection.navigateCalls).toContainEqual({
+      method: "toPluginPanel", path: "orchestrator", options: { subPath: "project/proj_other" },
+    });
   } finally {
     slot.lifecycle.unmount();
   }
 });
 
-it("filters profiles, distinguishes preview from selection and toggles the selected profile", async () => {
+it("filters profiles, previews details and clears the selected profile when turned off", async () => {
   const app = await loadApp();
   const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!;
   const { component: Action } = existing.actions![0];
   const { component: Banner } = existing.banners![0];
-  const { component: Menu } = existing.experimental_popups![0];
   const panelContract = {
     ...profileReadContract,
     agent_team_chat: agentTeamRpc.agent_team_chat,
@@ -71,9 +90,14 @@ it("filters profiles, distinguishes preview from selection and toggles the selec
   let current: { id: string; name: string } | null = null;
   let active = false;
   const slot = renderSlot<Record<string, never>, typeof panelContract>({
-    component: () => <><Action /><Menu /><Banner /></>,
+    component: () => <><Action /><Banner /></>,
   }, {}, {
     context: { projectId, threadId: "thr_agent_test" },
+    sdk: { plugins: { list: async () => ({
+      plugins: [{
+        id: "project-workspace", enabled: true, status: "running", app: { bundle: { compatible: true } },
+      }],
+    }) as Awaited<ReturnType<PluginBrowserBbSdk["plugins"]["list"]>> } },
     experimental_rpcContract: panelContract,
     rpc: {
       agent_teams_list: () => [{ ...reviewTeam, scope: "global" }],
@@ -93,11 +117,23 @@ it("filters profiles, distinguishes preview from selection and toggles the selec
   });
   try {
     const button = slot.getByRole("button", { name: "Orchestrator" });
-    expect(button.textContent).toBe("");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(button);
+    const popover = await slot.findByRole("dialog", { name: "Orchestrator profiles" });
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const settings = await within(popover).findByRole("link", { name: "Manage profiles" });
+    expect(settings.parentElement?.firstElementChild)
+      .toBe(within(popover).getByRole("tablist", { name: "Profile type" }));
+    expect(settings.getAttribute("href")).toBe(`/plugins/project-workspace/workspace/project/${projectId}/agents`);
+    expect(slot.container.contains(popover)).toBe(false);
+    fireEvent.keyDown(popover, { key: "Escape" });
+    await waitFor(() => expect(button.getAttribute("aria-expanded")).toBe("false"));
+    fireEvent.click(button);
     expect((slot.getByRole("switch", { name: "Active" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(slot.getByRole("tab", { name: "Teams" }));
-    const detailsButton = await slot.findByRole("button", { name: "Details for Review team (Global)" });
-    const globalFilter = slot.getByRole("switch", { name: "Global profiles" });
+    await slot.findByRole("button", { name: "Details for Review team (Global)" });
+    const globalFilter = slot.getByRole("switch", { name: "Show global profiles" });
+    expect(globalFilter.nextElementSibling?.contains(slot.getByRole("switch", { name: "Active" }))).toBe(true);
     expect(globalFilter.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(globalFilter);
     expect(slot.queryByRole("button", { name: "Details for Review team (Global)" })).toBeNull();
@@ -107,29 +143,40 @@ it("filters profiles, distinguishes preview from selection and toggles the selec
     expect(slot.container.contains(dialog)).toBe(false);
     expect(within(dialog).getByRole("navigation", { name: "Profiles" }).nextElementSibling)
       .toBe(within(dialog).getByRole("region", { name: "Profile details" }));
-    expect(slot.getByRole("button", { name: "Manage profiles" }).nextElementSibling)
+    expect((await within(dialog).findByRole("link", { name: "Manage profiles" })).nextElementSibling)
       .toBe(slot.getByRole("button", { name: "Close Orchestrator" }));
     expect(slot.getByRole("region", { name: "Profile details" }).textContent).toContain("Reviewer");
     expect(dialog.querySelector('[aria-label="Selected"]')).toBeNull();
     expect(current).toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Select profile" }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-    expect(slot.getByRole("button", { name: "Orchestrator: Review team" }).textContent).toBe("");
-    const activeSwitch = slot.getByRole("switch", { name: "Active" });
-    expect(activeSwitch.getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(activeSwitch);
-    await slot.findByRole("button", { name: "Orchestrator: Review team (inactive)" });
-    expect(slot.getByRole("button", { name: "Review team (Global)" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(await slot.findByRole("button", { name: "Orchestrator: Review team" }));
+    expect((await slot.findByRole("button", { name: "Review team (Global)" })).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(slot.getByRole("button", { name: "Details for Review team (Global)" }));
     const selectedDialog = await slot.findByRole("dialog", { name: "Orchestrator" });
     expect(selectedDialog.querySelector('[aria-label="Selected"]')).not.toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Close Orchestrator" }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-    fireEvent.click(slot.getByRole("button", { name: "Clear selection" }));
-    await waitFor(() => expect(slot.getByRole("switch", { name: "Active" }).hasAttribute("disabled")).toBe(true));
+
+    fireEvent.click(slot.getByRole("button", { name: "Orchestrator: Review team" }));
+    const activeSwitch = slot.getByRole("switch", { name: "Active" });
+    expect(activeSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(slot.queryByRole("button", { name: "Clear selection" })).toBeNull();
+    fireEvent.click(activeSwitch);
+    await slot.findByRole("button", { name: "Orchestrator" });
+    expect(current).toBeNull();
+    expect(activeSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(activeSwitch.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(slot.getByRole("tab", { name: "Teams" }));
+    expect((await slot.findByRole("button", { name: "Review team (Global)" })).getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(slot.getByRole("button", { name: "Review team (Global)" }));
     await waitFor(() => expect(slot.getByRole("switch", { name: "Active" }).getAttribute("aria-checked")).toBe("true"));
-    expect(slot.getByRole("button", { name: "Review team (Global)" }).getAttribute("aria-pressed")).toBe("true");
+    const teamButton = await slot.findByRole("button", { name: "Review team (Global)" });
+    expect(teamButton.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(teamButton);
+    await waitFor(() => expect(teamButton.getAttribute("aria-pressed")).toBe("false"));
+    expect(activeSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(current).toBeNull();
   } finally {
     slot.lifecycle.unmount();
   }
