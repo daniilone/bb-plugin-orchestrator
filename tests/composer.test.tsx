@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { fireEvent, waitFor, within } from "@testing-library/react";
-import type { PluginBrowserBbSdk } from "@get-bb/plugin-sdk/app";
+import type { ExperimentalThread, PluginBrowserBbSdk } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { expect, it } from "vitest";
 import { agentTeamRpc } from "../lib/agent-team-contract";
@@ -54,6 +54,7 @@ it("attaches the selected profile to the native draft for its current project", 
     fireEvent.click(await slot.findByRole("button", { name: "Select profile" }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
     expect(slot.inspection.composer.submits).toEqual([]);
+    expect(slot.inspection.composer.selection).toMatchObject({ providerId: "codex", model: reviewTeam.orchestrator.execution.model });
     fireEvent.click(slot.getByRole("button", { name: "Orchestrator: Review team" }));
     await slot.findByRole("button", { name: "Review team" });
     expect(slot.queryByRole("button", { name: "Start with profile" })).toBeNull();
@@ -84,7 +85,6 @@ it("filters profiles, previews details and clears the selected profile when turn
   const { component: Banner } = existing.banners![0];
   const panelContract = {
     ...profileReadContract,
-    agent_team_chat: agentTeamRpc.agent_team_chat,
     agent_thread_selection: agentTeamRpc.agent_thread_selection,
     agent_thread_set_active: agentTeamRpc.agent_thread_set_active,
     agent_thread_set: agentTeamRpc.agent_thread_set,
@@ -104,7 +104,6 @@ it("filters profiles, previews details and clears the selected profile when turn
     rpc: {
       agent_teams_list: () => [{ ...reviewTeam, scope: "global" }],
       agent_orchestrators_list: () => [],
-      agent_team_chat: () => null,
       agent_thread_selection: () => ({ profile: current, active }),
       agent_thread_set_active: (input) => {
         active = input.active;
@@ -151,11 +150,13 @@ it("filters profiles, previews details and clears the selected profile when turn
     expect(current).toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Select profile" }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+    expect(slot.inspection.composer.selection).toMatchObject({ model: reviewTeam.orchestrator.execution.model });
     fireEvent.click(await slot.findByRole("button", { name: "Orchestrator: Review team" }));
     expect((await slot.findByRole("button", { name: "Review team (Global)" })).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(slot.getByRole("button", { name: "Details for Review team (Global)" }));
     const selectedDialog = await slot.findByRole("dialog", { name: "Orchestrator" });
     expect(selectedDialog.querySelector('[aria-label="Selected"]')).not.toBeNull();
+    expect(within(selectedDialog).queryByRole("button", { name: "Team chat" })).toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Close Orchestrator" }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
 
@@ -180,5 +181,99 @@ it("filters profiles, previews details and clears the selected profile when turn
     expect(current).toBeNull();
   } finally {
     slot.lifecycle.unmount();
+  }
+});
+
+it("shows a Team chat toggle in the thread header row and renders the Team chat side-panel tab", async () => {
+  const app = await loadApp();
+  const headerRow = app.threadHeaderRows.find(({ id }) => id === "team-chat-toggle");
+  const tab = app.tabs.find(({ id, context }) => id === "team-chat" && context.kind === "thread");
+  expect(headerRow).toBeDefined();
+  expect(tab).toBeDefined();
+
+  const chatContract = { agent_team_chat: agentTeamRpc.agent_team_chat };
+  const threadId = "thr_team_lead";
+  const chatPage = {
+    name: "Review team",
+    teamId,
+    threadId,
+    messages: [{
+      id: 1,
+      author: "Lead",
+      kind: "task" as const,
+      text: "Check the diff for regressions.",
+      threadId,
+      recipient: "Reviewer",
+      time: "2026-12-17T14:00:00.000Z",
+    }],
+    nextBefore: null,
+  };
+
+  const emptyRow = renderSlot(headerRow!, { threadId, projectId, environment: null }, {
+    experimental_rpcContract: chatContract,
+    rpc: { agent_team_chat: () => null },
+  });
+  try {
+    await waitFor(() => expect(emptyRow.inspection.rpcCalls).toHaveLength(1));
+    expect(emptyRow.queryByRole("button", { name: /Team chat/i })).toBeNull();
+  } finally {
+    emptyRow.lifecycle.unmount();
+  }
+
+  const activeRow = renderSlot(headerRow!, { threadId, projectId, environment: null }, {
+    pluginId: "orchestrator",
+    experimental_rpcContract: chatContract,
+    rpc: { agent_team_chat: () => chatPage },
+    experimental_panel: { toggleTab: () => true },
+    experimental_panelTabs: {
+      open: true,
+      selectedKey: "tab-team-chat",
+      tabs: [{
+        key: "tab-team-chat",
+        title: "Team chat",
+        status: null,
+        closable: false,
+        detail: {
+          kind: "plugin",
+          pluginId: "orchestrator",
+          tab: { id: "team-chat", context: { kind: "thread" }, availability: "fixed" },
+          params: null,
+        },
+      }],
+    },
+  });
+  try {
+    const toggle = await activeRow.findByRole("button", { name: /Team chat/i });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(activeRow.container.textContent).toContain("Review team");
+    expect(toggle.textContent).toContain("1");
+    fireEvent.click(toggle);
+    expect(activeRow.inspection.experimental_panelCalls).toContainEqual({
+      method: "toggleTab",
+      options: { tab: { id: "team-chat", context: { kind: "thread" }, availability: "fixed" } },
+    });
+  } finally {
+    activeRow.lifecycle.unmount();
+  }
+
+  const tabSlot = renderSlot(
+    { component: tab!.component as React.ComponentType<{ threadId: string; environment: null }> },
+    { threadId, environment: null },
+    {
+      experimental_rpcContract: chatContract,
+      threads: {
+        [threadId]: {
+          status: "ready",
+          thread: { id: threadId, projectId } as ExperimentalThread,
+        },
+      },
+      rpc: { agent_team_chat: () => chatPage },
+    },
+  );
+  try {
+    expect(await tabSlot.findByText("Check the diff for regressions.")).toBeTruthy();
+    expect(tabSlot.getByRole("region", { name: "Team chat" }).textContent).toContain("Review team");
+  } finally {
+    tabSlot.lifecycle.unmount();
   }
 });

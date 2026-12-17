@@ -10,6 +10,7 @@ import {
 import { ProjectAgents } from "./components/project-agents";
 import { Button } from "./components/ui/button";
 import { OrchestratorDetailsDialog, OrchestratorProfileMenu, ThreadOrchestratorButton, orchestratorIcon, orchestratorPopupId } from "./components/thread-orchestrator";
+import { ThreadTeamChatBar, ThreadTeamChatTab, teamChatTabId, useTeamChatVisible } from "./components/thread-team-chat";
 import { NewThreadProfilePicker, selectedOrchestratorId, useAgentTeams, useMainOrchestrators } from "./components/thread-team";
 import { errorMessage } from "./components/utils";
 import { agentThreadLaunchRpc } from "./lib/agent-thread-launch";
@@ -96,6 +97,21 @@ function AgentComposer({ projectId }: { projectId?: string }) {
 
 export default definePluginApp((app) => {
   app.slots.navPanel({ id: "orchestrator", title: "Orchestrator", icon: orchestratorIcon, path: panelPath, component: OrchestratorPage });
+  app.slots.experimental_tab({
+    context: { kind: "thread" },
+    availability: "fixed",
+    id: teamChatTabId,
+    title: "Team chat",
+    icon: "MessageSquare",
+    layout: "flush",
+    useVisible: useTeamChatVisible,
+    component: ThreadTeamChatTab,
+  });
+  app.slots.experimental_threadHeaderRow({
+    id: "team-chat-toggle",
+    order: 10,
+    component: ThreadTeamChatBar,
+  });
   app.composer.customize({
     id: "existing-thread", scopes: ["thread"],
     actions: [{ id: "open-orchestrator", component: ThreadOrchestratorButton }],

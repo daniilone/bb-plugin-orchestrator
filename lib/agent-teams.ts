@@ -109,8 +109,7 @@ function assignmentEnvironment(parent: { environmentId: string | null }) {
     : { type: "reuse" as const, environmentId: parent.environmentId };
 }
 
-function agentExecution(role: AgentRole) {
-  const { providerId, model, reasoningLevel, serviceTier } = role.execution;
+function agentExecution({ providerId, model, reasoningLevel, serviceTier }: AgentRole["execution"]) {
   return {
     providerId,
     model,
@@ -282,15 +281,26 @@ export async function registerAgentTeams(bb: BbPluginApi) {
   async function spawnProfile(
     request: Parameters<typeof spawnAgentThread>[1],
     metadata: Parameters<typeof spawnAgentThread>[2],
-    reserves: Execution[] | undefined,
+    role: AgentRole,
   ) {
-    if (!reserves?.length || !await reserveAvailable(bb)) return spawnAgentThread(threads, request, metadata);
-    return spawnWithReserves(request, reserves, (execution, remaining, context, fallback) => {
-      if (!fallback) return spawnAgentThread(threads, request, metadata);
-      const { sessionOptions: _session, serviceTier: _tier, ...base } = request;
-      return spawnAgentThread(threads, {
-        ...base, ...execution, input: [...context, ...base.input],
-      }, continuationMetadata(metadata, request.projectId, null, execution, remaining ?? []));
+    const { sessionOptions, reasoningLevel: _reasoning, serviceTier: _tier, ...base } = request;
+    function profileRequest(execution: Execution, input: typeof base.input) {
+      const configured = agentExecution(execution);
+      return {
+        ...base, ...configured, input,
+        executionInputSources: {
+          ...configured.executionInputSources,
+          permissionMode: request.executionInputSources.permissionMode,
+        },
+        ...(request.providerId === execution.providerId ? { sessionOptions } : {}),
+      };
+    }
+    const primary = profileRequest(role.execution, base.input);
+    if (!role.reserves?.length || !await reserveAvailable(bb)) return spawnAgentThread(threads, primary, metadata);
+    return spawnWithReserves(role.execution, role.reserves, (execution, remaining, context, fallback) => {
+      if (!fallback) return spawnAgentThread(threads, primary, metadata);
+      return spawnAgentThread(threads, profileRequest(execution, [...context, ...base.input]),
+        continuationMetadata(metadata, request.projectId, null, execution, remaining ?? []));
     });
   }
 
@@ -626,6 +636,14 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     return { profile: await summarize(metadata[pausedProfileKey]), active: false };
   }
 
+  async function profileRole(thread: WorkspaceThread, metadata: Metadata) {
+    const { id, projectId, originKind, originPluginId } = thread;
+    if (originKind === "fork") return null;
+    const allowLaunch = originPluginId === bb.pluginId;
+    const coordinator = orchestratorFromMetadata(metadata, id, projectId, allowLaunch);
+    return coordinator ?? (await teamFromMetadata(metadata, id, projectId, allowLaunch))?.orchestrator ?? null;
+  }
+
   async function changeThreadProfile<T>(threadId: string, update: () => Promise<T>) {
     if (changingProfiles.has(threadId)) throw new Error("An Orchestrator change is already in progress.");
     changingProfiles.add(threadId);
@@ -638,8 +656,11 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     }
   }
 
-  async function prepareThreadProfileChange(thread: WorkspaceThread, includeWorkers: boolean, signal: AbortSignal) {
+  async function prepareThreadProfileChange(thread: WorkspaceThread, includeWorkers: boolean, signal: AbortSignal, execution?: Execution) {
     const { id: threadId, projectId } = thread;
+    if (execution && execution.providerId !== thread.providerId) {
+      throw new Error(`This profile uses ${execution.providerId}. Select it when creating a new chat.`);
+    }
     if (await hasUnfinishedAssignments(threadId, projectId, signal, includeWorkers)) {
       throw new Error("Change the profile after its unfinished assignments are resolved.");
     }
@@ -649,6 +670,9 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     }
     // Reconstruct the provider session on the next send with the new tool list.
     await threads.stop({ threadId });
+    if (execution) {
+      await threads.update({ threadId, model: execution.model, reasoningLevel: execution.reasoningLevel || null });
+    }
   }
 
   async function legacyAssignmentTopic(threadId: string, signal: AbortSignal) {
@@ -837,7 +861,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         signal.throwIfAborted();
         const managed = Boolean(worker.reserves?.length || team.orchestrator.reserves?.length || parentId !== threadId) && await reserveAvailable(bb);
         const child = await spawnWithReserves(worker.execution, managed ? worker.reserves : undefined, (execution, reserves, startupContext) => threads.spawn({
-          ...agentExecution({ ...worker, execution }),
+          ...agentExecution(execution),
           projectId,
           environment: assignmentEnvironment(parent),
           parentThreadId: parentId,
@@ -1001,7 +1025,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       const child = await spawnWithReserves(team.orchestrator.execution, managed ? team.orchestrator.reserves : undefined, (execution, reserves, startupContext) => {
         const binding = { projectId, team: { ...team, orchestrator: { ...team.orchestrator, execution, ...(reserves ? { reserves } : {}) } } };
         return threads.spawn({
-          ...agentExecution({ ...team.orchestrator, execution }),
+          ...agentExecution(execution),
           projectId,
           environment: assignmentEnvironment(parent),
           parentThreadId: parentId,
@@ -1251,13 +1275,24 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     resolve: () => ({ context: "This pill identifies the selected Orchestrator profile. It is not part of the task." }),
   });
 
-  bb.experimental_hooks.on("message.dispatch", async ({ experimental_submission, thread, project, initiator, attempt, input }) => {
+  bb.experimental_hooks.on("message.dispatch", async ({ experimental_submission, thread, project, initiator, attempt, input, requestedExecution }) => {
     const explicit = experimental_submission?.pluginId === bb.pluginId;
     const initialRequest = thread.status === "pending" && thread.parentThreadId === null &&
       initiator === "user" && attempt === "start-turn";
-    if (!initialRequest) return explicit
-      ? { action: "reject", message: "Use this profile action when creating a new thread." }
-      : { action: "proceed" };
+    if (explicit && !initialRequest) return { action: "reject", message: "Use this profile action when creating a new thread." };
+    if (attempt !== "start-turn" || thread.parentThreadId !== null || thread.originKind === "fork") return { action: "proceed" };
+
+    function checkModel({ providerId, model }: Execution) {
+      if (requestedExecution.providerId === providerId && requestedExecution.model === model) return null;
+      return { action: "reject" as const, message: `The Orchestrator profile requires ${providerId} / ${model}. Select that model in the composer or clear the profile.` };
+    }
+
+    async function checkBoundProfile() {
+      if (changingProfiles.has(thread.id)) return { action: "reject" as const, message: "Wait until the Orchestrator profile change finishes." };
+      const role = await profileRole(thread, await threads.getPluginMetadata({ threadId: thread.id }));
+      return (role && checkModel(role.execution)) || { action: "proceed" as const };
+    }
+    if (!initialRequest) return checkBoundProfile();
 
     const prefix = draftProfileProvider + ":";
     const draftItems = new Set<string>();
@@ -1277,7 +1312,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       }
       hasPrompt ||= text.trim().length > 0;
     }
-    if (!explicit && draftItems.size === 0) return { action: "proceed" };
+    if (!explicit && draftItems.size === 0) return checkBoundProfile();
     const selection = explicit
       ? agentComposerSubmission.safeParse(experimental_submission.data).data
       : draftItems.size === 1 ? readDraftProfileItem([...draftItems][0]) : null;
@@ -1291,9 +1326,15 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     try {
       const set: NonNullable<Parameters<typeof threads.updatePluginMetadata>[0]["set"]> = { agentProfileLaunch: threadId };
       if (profile.kind === "orchestrator") {
-        set.agentOrchestrator = await prepareOrchestrator(projectId, profile.id, threadId);
+        const binding = await prepareOrchestrator(projectId, profile.id, threadId);
+        const mismatch = checkModel(binding.orchestrator.execution);
+        if (mismatch) return mismatch;
+        set.agentOrchestrator = binding;
       } else {
-        set.agentTeam = await prepareTeam(projectId, profile.id, threadId);
+        const binding = await prepareTeam(projectId, profile.id, threadId);
+        const mismatch = checkModel(binding.team.orchestrator.execution);
+        if (mismatch) return mismatch;
+        set.agentTeam = binding;
       }
       await threads.updatePluginMetadata({ threadId, set, remove: [profile.kind === "team" ? "agentOrchestrator" : "agentTeam"] });
       return { action: "proceed" };
@@ -1309,10 +1350,10 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       await projects.get({ projectId, signal });
       if (profile.kind === "team") {
         const agentTeam = await prepareTeam(projectId, profile.id);
-        return spawnProfile(request, { agentTeam }, agentTeam.team.orchestrator.reserves);
+        return spawnProfile(request, { agentTeam }, agentTeam.team.orchestrator);
       }
       const agentOrchestrator = await prepareOrchestrator(projectId, profile.id);
-      return spawnProfile(request, { agentOrchestrator }, agentOrchestrator.orchestrator.reserves);
+      return spawnProfile(request, { agentOrchestrator }, agentOrchestrator.orchestrator);
     },
   });
 
@@ -1392,7 +1433,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         if (current.active === active) return current;
         if (!current.profile) throw new Error("Select an Orchestrator profile first.");
         const binding = profileMetadataSchema.parse(active ? metadata[pausedProfileKey] : metadata);
-        await prepareThreadProfileChange(thread, current.profile.kind === "orchestrator", signal);
+        const role = active ? await profileRole(thread, binding) : null;
+        await prepareThreadProfileChange(thread, current.profile.kind === "orchestrator", signal, role?.execution);
         await threads.updatePluginMetadata({
           threadId,
           set: active ? binding : { [pausedProfileKey]: binding },
@@ -1464,14 +1506,14 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         const current = await boundOrchestrator(threadId, projectId, signal);
         if ("orchestratorId" in selection) {
           const binding = await prepareOrchestrator(projectId, selection.orchestratorId, threadId);
-          await prepareThreadProfileChange(current.thread, current.orchestrator !== null, signal);
+          await prepareThreadProfileChange(current.thread, current.orchestrator !== null, signal, binding.orchestrator.execution);
           await threads.updatePluginMetadata({
             threadId, set: { agentOrchestrator: binding }, remove: ["agentTeam", "agentTeamLaunch", pausedProfileKey],
           });
           return { id: binding.orchestrator.id, name: binding.orchestrator.name, kind: "orchestrator" as const };
         }
         const binding = selection.teamId === null ? null : await prepareTeam(projectId, selection.teamId, threadId);
-        await prepareThreadProfileChange(current.thread, current.orchestrator !== null, signal);
+        await prepareThreadProfileChange(current.thread, current.orchestrator !== null, signal, binding?.team.orchestrator.execution);
         if (!binding) {
           await threads.updatePluginMetadata({ threadId, remove: [...profileMetadataKeys, pausedProfileKey] });
           return null;

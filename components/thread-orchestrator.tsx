@@ -9,12 +9,12 @@ import {
   useSdk,
   type ComposerDraftSnapshot,
   type ComposerMention,
+  type ComposerSelection,
   type PluginComposerScope,
 } from "@get-bb/plugin-sdk/app";
 import { agentTeamRpc, type AgentTeam, type MainOrchestrator, type ThreadAgentSummary } from "@/lib/agent-team-contract";
 import { draftProfileItem, draftProfileProvider, readDraftProfileItem } from "@/lib/agent-thread-launch";
 import { usePortalScopeProps } from "@/lib/portal-scope";
-import { TeamChat } from "./team-chat";
 import { hasAvailableTeam, OrchestratorComposition, profileLabel, TeamComposition, useAgentTeams, useMainOrchestrators } from "./thread-team";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -53,19 +53,34 @@ function isSelected(current: ThreadAgentSummary | undefined, profile: Profile) {
   return current?.id === profile.value.id && (current.kind ?? "team") === profile.kind;
 }
 
+function profileSelection(profile: Profile): ComposerSelection {
+  const execution = profile.kind === "orchestrator" ? profile.value.execution : profile.value.orchestrator.execution;
+  return {
+    providerId: execution.providerId,
+    model: execution.model,
+    reasoningLevel: (execution.reasoningLevel || undefined) as ComposerSelection["reasoningLevel"],
+    serviceTier: execution.serviceTier,
+  };
+}
+
 function useThreadSelection({ projectId, threadId }: ThreadScope) {
+  const composer = useComposer();
   const rpc = useRpc<typeof agentTeamRpc>();
   const input = { projectId, threadId };
   const query = useRpcQuery({ contract: agentTeamRpc, method: "agent_thread_selection", input });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
 
-  async function update(write: () => Promise<unknown>, done?: () => void) {
+  async function update(write: () => Promise<unknown>, done?: () => void, profile?: Profile) {
     setSaving(true);
     setError(undefined);
     try {
       await write();
       await query.refetch();
+      if (profile) {
+        const { providerId: _provider, ...selection } = profileSelection(profile);
+        await composer.setSelection(selection);
+      }
       done?.();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -83,12 +98,12 @@ function useThreadSelection({ projectId, threadId }: ThreadScope) {
     const current = query.data;
     if (profile && isSelected(current?.profile, profile)) {
       if (current?.active) { done?.(); return; }
-      return update(() => rpc.call("agent_thread_set_active", { ...input, active: true }), done);
+      return update(() => rpc.call("agent_thread_set_active", { ...input, active: true }), done, profile);
     }
     const selection = profile?.kind === "orchestrator"
       ? { ...input, orchestratorId: profile.value.id }
       : { ...input, teamId: profile?.value.id ?? null };
-    return update(() => rpc.call("agent_thread_set", selection), done);
+    return update(() => rpc.call("agent_thread_set", selection), done, profile ?? undefined);
   }
 
   return { ...query, saving, writeError: error, setActive, select };
@@ -111,6 +126,8 @@ function DraftButton({ projectId }: { projectId?: string }) {
   const composer = useComposer();
   const pluginId = usePluginId();
   const [details, setDetails] = useState<ProfileDetails | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [writeError, setWriteError] = useState<string>();
   const marker = composer.draft.mentions.find((mention) => mention.kind === "plugin" &&
     mention.pluginId === pluginId && mention.provider === draftProfileProvider);
   const item = marker?.kind === "plugin" ? readDraftProfileItem(marker.id) : null;
@@ -127,8 +144,24 @@ function DraftButton({ projectId }: { projectId?: string }) {
     data: { active: !!profile, profile: profile && {
       id: profile.id, name: marker!.label, kind: profile.kind === "team" ? undefined : profile.kind,
     } },
-    saving: composer.isSubmitting, error: null, writeError: undefined,
+    saving: saving || composer.isSubmitting, error: null, writeError,
     async select(next, done) {
+      setWriteError(undefined);
+      if (next) {
+        setSaving(true);
+        try {
+          const requested = profileSelection(next);
+          const applied = await composer.setSelection(requested);
+          if (applied.providerId !== requested.providerId || applied.model !== requested.model) {
+            throw new Error(`This composer does not offer ${requested.providerId} / ${requested.model}.`);
+          }
+        } catch (cause) {
+          setWriteError(errorMessage(cause));
+          return;
+        } finally {
+          setSaving(false);
+        }
+      }
       composer.replace((draft) => {
         const { text, mentions } = withoutDraftMarker(draft, marker);
         if (!next) return { text, mentions };
@@ -360,10 +393,10 @@ export function OrchestratorDetailsDialog() {
 type DialogProps = { details: ProfileDetails | null; close: () => void };
 function ThreadDialog({ scope, ...props }: DialogProps & { scope: ThreadScope }) {
   const selection = useThreadSelection(scope);
-  return <ProfileDialog {...props} projectId={scope.projectId} threadId={scope.threadId} selection={selection} />;
+  return <ProfileDialog {...props} projectId={scope.projectId} selection={selection} />;
 }
 
-type ProfileDialogProps = DialogProps & { projectId: string; threadId?: string; selection: Selection };
+type ProfileDialogProps = DialogProps & { projectId: string; selection: Selection };
 function ProfileDialog({ details, close, ...props }: ProfileDialogProps) {
   const composer = useComposer();
   return (
@@ -376,13 +409,11 @@ function ProfileDialog({ details, close, ...props }: ProfileDialogProps) {
   );
 }
 
-function DetailsContent({ projectId, threadId, selection, details, close }: ProfileDialogProps & { details: ProfileDetails }) {
+function DetailsContent({ projectId, selection, details, close }: ProfileDialogProps & { details: ProfileDetails }) {
   const { teams, coordinators } = details;
   const [profile, setProfile] = useState(details.profile);
   const selected = isSelected(selection.data?.profile, profile);
   const unavailable = profile.kind === "orchestrator" && !hasAvailableTeam(profile.value, teams);
-  const { data: chat } = useRpcQuery({ contract: agentTeamRpc, method: "agent_team_chat", input: { projectId, threadId: threadId ?? "" }, enabled: !!threadId && selected });
-  const [showChat, setShowChat] = useState(false);
 
   return (
     <>
@@ -397,14 +428,7 @@ function DetailsContent({ projectId, threadId, selection, details, close }: Prof
           </Button>
         </DialogClose>
       </header>
-      {chat ? <div className="flex shrink-0 gap-1 border-b border-border px-4 py-2">
-        <Button type="button" size="sm" variant={showChat ? "ghost" : "secondary"} aria-pressed={!showChat} onClick={() => setShowChat(false)}>Profile</Button>
-        <Button type="button" size="sm" variant={showChat ? "secondary" : "ghost"} aria-pressed={showChat} onClick={() => setShowChat(true)}>Team chat</Button>
-      </div> : null}
-      {showChat && chat && threadId ? (
-        <TeamChat projectId={projectId} threadId={threadId} name={chat.name}
-          leadId={chat.threadId} messages={chat.messages} nextBefore={chat.nextBefore} />
-      ) : <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,2fr)_minmax(0,3fr)] grid-rows-[minmax(0,1fr)] gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] sm:gap-4 sm:p-4">
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,2fr)_minmax(0,3fr)] grid-rows-[minmax(0,1fr)] gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] sm:gap-4 sm:p-4">
         <nav aria-label="Profiles" className="min-w-0 space-y-3 overflow-y-auto rounded-lg border border-border p-1.5">
           {tabs.map(({ kind, label }) => {
             const options: Profile[] = kind === "orchestrator"
@@ -418,7 +442,7 @@ function DetailsContent({ projectId, threadId, selection, details, close }: Prof
                 return <Button key={option.value.id} type="button" size="sm" variant={focused ? "secondary" : "ghost"}
                   aria-pressed={focused} disabled={selection.saving}
                   className="h-auto min-h-8 w-full justify-start whitespace-normal text-left"
-                  onClick={() => { setProfile(option); setShowChat(false); }}>
+                  onClick={() => setProfile(option)}>
                   <span className="min-w-0 flex-1 break-words">{profileLabel(option.value)}</span>
                   {isSelected(selection.data?.profile, option) ? <Icon name="Check" className="size-4 text-primary" aria-label="Selected" /> : null}
                 </Button>;
@@ -431,7 +455,7 @@ function DetailsContent({ projectId, threadId, selection, details, close }: Prof
           {profile.kind === "orchestrator" ? <OrchestratorComposition orchestrator={profile.value} teams={teams} />
             : <TeamComposition team={profile.value} />}
         </section>
-      </div>}
+      </div>
       <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-2">
         {selection.writeError || selection.error ? <p className="mr-auto break-words text-xs text-destructive" role="alert">
           {selection.writeError || errorMessage(selection.error)}

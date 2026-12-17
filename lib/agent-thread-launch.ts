@@ -57,7 +57,7 @@ export const agentThreadLaunchRpc = defineRpcContract({
 
 export function spawnAgentThread(
   threads: BbPluginApi["sdk"]["threads"],
-  request: z.output<typeof composerRequest>,
+  request: Omit<z.output<typeof composerRequest>, "reasoningLevel"> & { reasoningLevel?: string },
   pluginMetadata: NonNullable<Spawn["pluginMetadata"]>,
 ) {
   return threads.spawn({ ...(request as Spawn), pluginMetadata });

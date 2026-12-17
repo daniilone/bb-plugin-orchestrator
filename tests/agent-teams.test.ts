@@ -43,7 +43,7 @@ function makeTeam(): AgentTeam {
 
 async function setup({ launchedByOrchestrator = false } = {}) {
   const output = vi.fn(async () => ({ output: "Review complete." }));
-  const root = makeThreadResponse({ id: rootId, projectId, environmentId: "env_worktree", status: "idle", originPluginId: launchedByOrchestrator ? pluginId : null });
+  const root = makeThreadResponse({ id: rootId, projectId, providerId: "codex", environmentId: "env_worktree", status: "idle", originPluginId: launchedByOrchestrator ? pluginId : null });
   const child = makeThreadResponse({ id: childId, projectId, parentThreadId: rootId, originPluginId: pluginId, status: "idle" });
   const assignment = { ...child, queuedWork: "none" as "none" | "waiting", hasPendingInteraction: false };
   const assignments = [assignment];
@@ -56,6 +56,7 @@ async function setup({ launchedByOrchestrator = false } = {}) {
         list: async ({ offset = 0, limit }) => assignments.slice(offset, offset + limit),
         spawn: async ({ parentThreadId }) => parentThreadId ? child : root,
         get: async ({ threadId }) => threadId === rootId ? root : child,
+        update: async ({ threadId }) => threadId === rootId ? root : child,
         getPluginMetadata: async ({ threadId }) => metadata.get(threadId) ?? {},
         updatePluginMetadata: async ({ threadId, set, remove }) => {
           const next = { ...metadata.get(threadId), ...set };
@@ -116,10 +117,10 @@ describe("Orchestrator agent teams", () => {
       await expect(dispatch(pluginId, "proj_other")).resolves.toMatchObject({ action: "reject" });
       expect(metadata.has(rootId)).toBe(false);
       const label = "Review team";
-      const draftDispatch = (project: string, text: string) => {
+      const draftDispatch = (project: string, text: string, model = team.orchestrator.execution.model) => {
         const start = text.length - label.length;
         return decide(makeMessageDispatchHookContext({
-          ...initial, input: { text, blocks: [{ type: "text", text, mentions: [{
+          ...initial, requestedExecution: { providerId: "codex", model }, input: { text, blocks: [{ type: "text", text, mentions: [{
             start, end: text.length, resource: {
               kind: "plugin", pluginId, itemId: `draft-profile:${project}/team/${team.id}`, label,
             },
@@ -128,6 +129,8 @@ describe("Orchestrator agent teams", () => {
       };
       await expect(draftDispatch(projectId, label)).resolves.toMatchObject({ action: "reject" });
       await expect(draftDispatch("proj_other", "Проверь изменения " + label)).resolves.toMatchObject({ action: "reject" });
+      await expect(draftDispatch(projectId, "Проверь изменения " + label, "chat-model")).resolves.toMatchObject({ action: "reject" });
+      expect(metadata.has(rootId)).toBe(false);
       await expect(draftDispatch(projectId, "Проверь изменения " + label)).resolves.toEqual({ action: "proceed" });
       await expect(harness.behavior.callRpc("agent_thread_get", context)).resolves.toEqual({ id: team.id, name: team.name });
       const configuration = await harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({
@@ -150,7 +153,7 @@ describe("Orchestrator agent teams", () => {
     try {
       await callRpc("agent_teams_save", { projectId, team });
       const request = {
-        projectId, providerId: "claude-code", model: "orchestrator-model",
+        projectId, providerId: "claude-code", model: "chat-model",
         reasoningLevel: "", permissionMode: "default", environment: { type: "project-default" },
         executionInputSources: { providerId: "explicit", model: "explicit" },
         input: [{ type: "text", text: "Review the changes", mentions: [] }],
@@ -163,6 +166,7 @@ describe("Orchestrator agent teams", () => {
       const [spawn] = harness.inspection.sdk.callsTo("threads.spawn");
       const [args] = spawn as [{ originPluginId: string; pluginMetadata: PluginAgentConfigurationContext["pluginMetadata"] }];
       expect(args.originPluginId).toBe(pluginId);
+      expect(args).toMatchObject(team.orchestrator.execution);
       expect(args.pluginMetadata).toEqual({ agentTeam: expect.objectContaining({ projectId, team }) });
       const configuration = await resolveAgentConfiguration(makePluginAgentConfigurationContext({
         origin: { kind: null, pluginId },
@@ -571,7 +575,16 @@ describe("Orchestrator agent teams", () => {
     const { harness, metadata } = await setup();
     const { callRpc, resolveAgentConfiguration } = harness.behavior;
     const first = makeTeam();
-    const second = { ...makeTeam(), name: "Second team" };
+    const second = makeTeam();
+    second.name = "Second team";
+    second.orchestrator.execution.model = "second-lead-model";
+    const dispatch = (model: string) => harness.inspection.registrations.hooks["message.dispatch"]!(
+      makeMessageDispatchHookContext({
+        thread: { id: rootId, projectId, status: "idle", providerId: "codex" },
+        project: { id: projectId },
+        requestedExecution: { providerId: "codex", model },
+      }),
+    );
     const configuration = () => resolveAgentConfiguration(makePluginAgentConfigurationContext({
       origin: { kind: null, pluginId: null },
       thread: { id: rootId },
@@ -588,9 +601,15 @@ describe("Orchestrator agent teams", () => {
       expect(firstConfig.instructions).toContain(first.workers[0].id);
       expect(firstConfig.instructions).toContain("Handle straightforward work yourself");
       expect(await callRpc("agent_thread_set", { ...context, teamId: second.id })).toEqual({ id: second.id, name: second.name });
+      expect(harness.sdk.callsTo("threads.update").map(([args]) => args)).toEqual([first, second].map(({ orchestrator }) => ({
+        threadId: rootId, model: orchestrator.execution.model, reasoningLevel: orchestrator.execution.reasoningLevel,
+      })));
+      await expect(dispatch(first.orchestrator.execution.model)).resolves.toMatchObject({ action: "reject" });
+      await expect(dispatch(second.orchestrator.execution.model)).resolves.toEqual({ action: "proceed" });
       expect((await configuration()).instructions).toContain(second.workers[0].id);
       expect(await callRpc("agent_thread_set", { ...context, teamId: null })).toBeNull();
       expect(await callRpc("agent_thread_get", context)).toBeNull();
+      await expect(dispatch("chat-model")).resolves.toEqual({ action: "proceed" });
       const noTeamConfig = await configuration();
       expect(noTeamConfig.tools).toEqual([]);
       expect(noTeamConfig.instructions ?? "").not.toContain("For every new user request");
@@ -625,6 +644,9 @@ describe("Orchestrator agent teams", () => {
       await callRpc("agent_orchestrators_save", { projectId, orchestrator: coordinator });
 
       await callRpc("agent_thread_set", { ...context, orchestratorId: coordinator.id });
+      expect(harness.sdk.callsTo("threads.update")[0][0]).toMatchObject({
+        threadId: rootId, model: coordinator.execution.model, reasoningLevel: coordinator.execution.reasoningLevel,
+      });
       expect(await configuration()).toEqual(initial);
       expect(await callAgentTool(profileTool, {}, context)).toContain('"Main"');
       expect(JSON.parse(String(await callAgentTool(availableTeams, {}, context))).teams).toEqual([
@@ -729,7 +751,7 @@ describe("Reserve Provider integration", () => {
     type Spawn = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0];
     const calls: Spawn[] = [];
     const metadata = new Map<string, NonNullable<Spawn["pluginMetadata"]>>();
-    const started = new Map([[rootId, makeThreadResponse({ id: rootId, projectId, environmentId: "env_worktree", status: "idle" })]]);
+    const started = new Map([[rootId, makeThreadResponse({ id: rootId, projectId, providerId: "codex", environmentId: "env_worktree", status: "idle" })]]);
     const send = vi.fn(async (_args: Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]) => ({ ok: true as const, delivery: "sent" as const, messageSequence: null }));
     const fake = createFakePluginHost({
       pluginId,
@@ -741,6 +763,7 @@ describe("Reserve Provider integration", () => {
         projects: { get: async () => ({ id: projectId }) },
         threads: {
           get: async ({ threadId }) => started.get(threadId)!,
+          update: async ({ threadId }) => started.get(threadId)!,
           getPluginMetadata: async ({ threadId }) => metadata.get(threadId) ?? {},
           updatePluginMetadata: async ({ threadId, set }) => {
             const data = { ...metadata.get(threadId), ...set };
