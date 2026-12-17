@@ -47,7 +47,9 @@ it("attaches the selected profile to the native draft for its current project", 
     const button = slot.getByRole("button", { name: "Orchestrator" });
     expect(slot.queryByRole("combobox")).toBeNull();
     fireEvent.click(button);
-    fireEvent.click(slot.getByRole("tab", { name: "Teams" }));
+    const tabs = slot.getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["Teams", "Orchestrators"]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
     fireEvent.click(await slot.findByRole("button", { name: "Details for Review team" }));
     fireEvent.click(await slot.findByRole("button", { name: "Select profile" }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
@@ -130,7 +132,6 @@ it("filters profiles, previews details and clears the selected profile when turn
     await waitFor(() => expect(button.getAttribute("aria-expanded")).toBe("false"));
     fireEvent.click(button);
     expect((slot.getByRole("switch", { name: "Active" }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(slot.getByRole("tab", { name: "Teams" }));
     await slot.findByRole("button", { name: "Details for Review team (Global)" });
     const globalFilter = slot.getByRole("switch", { name: "Show global profiles" });
     expect(globalFilter.nextElementSibling?.contains(slot.getByRole("switch", { name: "Active" }))).toBe(true);

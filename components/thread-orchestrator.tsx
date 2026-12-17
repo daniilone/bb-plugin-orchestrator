@@ -228,7 +228,7 @@ export function OrchestratorProfileMenu() {
     }} />;
 }
 
-const tabs = [{ kind: "orchestrator", label: "Orchestrators" }, { kind: "team", label: "Teams" }] as const;
+const tabs = [{ kind: "team", label: "Teams" }, { kind: "orchestrator", label: "Orchestrators" }] as const;
 
 function ThreadPopup({ scope, more }: { scope: ThreadScope; more: MenuProps["more"] }) {
   const selection = useThreadSelection(scope);
@@ -241,7 +241,7 @@ function ProfileMenu({ projectId, selection, more, close }: MenuProps) {
   const teamCatalog = useAgentTeams(projectId);
   const coordinatorCatalog = useMainOrchestrators(projectId);
   const [tabPreference, setTab] = useState<Profile["kind"]>();
-  const tab = tabPreference ?? (selection.data?.profile && !selection.data.profile.kind ? "team" : "orchestrator");
+  const tab = tabPreference ?? selection.data?.profile?.kind ?? "team";
   const [showGlobal, setShowGlobal] = useState(true);
   const teams = teamCatalog.teams ?? [];
   const coordinators = coordinatorCatalog.orchestrators ?? [];

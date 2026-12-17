@@ -4,7 +4,7 @@ Orchestrator is a standalone BB plugin for agent teams, coordinators, and
 delegation. It adds **Orchestrator** and **Team chat** to ordinary BB threads.
 Open **Orchestrator** in BB to manage global and project profiles.
 In new and existing threads, click **Orchestrator** beside the microphone to open
-the **Orchestrators** and **Teams** tabs. To start a new thread with a profile,
+the **Teams** and **Orchestrators** tabs. To start a new thread with a profile,
 select a profile and send your first message with the send button or Enter. The selected profile appears in the draft and is applied before the first turn.
 Use **Show global profiles** to include or hide the global library, and the info icon
 to review a profile's details. Click the active profile again or turn off

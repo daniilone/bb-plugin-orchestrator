@@ -5,7 +5,7 @@ description: Configure agent teams and coordinators and use them in BB threads.
 
 Open **Orchestrator** in BB to manage global and project profiles.
 In new and existing threads, click **Orchestrator** beside the microphone to open
-the **Orchestrators** and **Teams** tabs. To start a new thread with a profile,
+the **Teams** and **Orchestrators** tabs. To start a new thread with a profile,
 select a profile and send your first message with the send button or Enter. The selected profile appears in the draft and is applied before the first turn. Use the info icon to review a profile. Click the active profile again or
 turn off **Active** to clear the selection. Wait for the thread's current work and
 assignments to finish before changing or clearing the profile. Open **Team chat**
