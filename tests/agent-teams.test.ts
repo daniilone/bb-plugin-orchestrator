@@ -331,10 +331,12 @@ describe("Orchestrator agent teams", () => {
       records.get(worker.threadId)!.title = build.workers[0].name;
       const keys = [rootId, buildChat.threadId, worker.threadId, fork.id, "thr_plain"];
       expect(await callRpc("agent_thread_badges", { keys })).toEqual({
-        [rootId]: { profile: { kind: "orchestrator", name: profile.name, detail: profile.execution.model } },
+        [rootId]: { profile: { kind: "orchestrator", name: profile.name, detail: profile.execution.model,
+          providerId: profile.execution.providerId, reasoningLevel: profile.execution.reasoningLevel } },
         [buildChat.threadId]: {
           profile: { kind: "team", name: build.name, detail: build.orchestrator.name },
-          agent: { name: build.orchestrator.name, team: build.name, role: "Team lead", model: build.orchestrator.execution.model },
+          agent: { name: build.orchestrator.name, team: build.name, role: "Team lead", model: build.orchestrator.execution.model,
+            reasoningLevel: build.orchestrator.execution.reasoningLevel },
         },
         [worker.threadId]: {
           topic: "Implement the export.",

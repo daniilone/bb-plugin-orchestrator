@@ -123,8 +123,11 @@ it("filters profiles, previews details and clears the selected profile when turn
     const popover = await slot.findByRole("dialog", { name: "Orchestrator profiles" });
     expect(button.getAttribute("aria-expanded")).toBe("true");
     const settings = await within(popover).findByRole("link", { name: "Manage profiles" });
-    expect(settings.parentElement?.firstElementChild)
-      .toBe(within(popover).getByRole("tablist", { name: "Profile type" }));
+    const tabList = within(popover).getByRole("tablist", { name: "Profile type" });
+    expect(settings.parentElement?.firstElementChild).toBe(tabList);
+    const teamsTab = within(tabList).getByRole("tab", { name: "Teams", selected: true });
+    const orchestratorsTab = within(tabList).getByRole("tab", { name: "Orchestrators", selected: false });
+    expect(within(tabList).getAllByRole("tab")).toEqual([teamsTab, orchestratorsTab]);
     expect(settings.getAttribute("href")).toBe(`/plugins/project-workspace/workspace/project/${projectId}/agents`);
     expect(slot.container.contains(popover)).toBe(false);
     fireEvent.keyDown(popover, { key: "Escape" });

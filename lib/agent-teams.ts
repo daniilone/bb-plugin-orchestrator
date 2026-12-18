@@ -86,6 +86,7 @@ const assignmentSchema = z.object({
   member: identitySchema,
   role: z.enum(["Team lead", "Worker"]).optional(),
   model: z.string().optional(),
+  reasoningLevel: z.string().optional(),
   color: threadBadgeColorSchema.optional(),
   coordinator: identitySchema.optional(),
   reserves: z.array(executionSchema).optional(),
@@ -322,7 +323,9 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     }
     const parsed = assignmentMetadataSchema.safeParse(metadata);
     if (parentId && parsed.success && (!source || (source.originPluginId === bb.pluginId && readAssignment(metadata, projectId, parentId)))) {
-      Object.assign(fields, workerMetadata({ ...parsed.data.usageAssignment, model: next.model, reserves: remaining }, projectId, parentId));
+      Object.assign(fields, workerMetadata({
+        ...parsed.data.usageAssignment, model: next.model, reasoningLevel: next.reasoningLevel, reserves: remaining,
+      }, projectId, parentId));
     }
     return fields;
   }
@@ -708,7 +711,12 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       : (savedProfileTeam ? savedProfileTeam.badgeColor : team?.badgeColor);
     const colorField = profileColor ? { color: profileColor } : {};
     const profile = coordinator
-      ? { kind: "orchestrator" as const, name: coordinator.name, detail: coordinator.execution.model, ...colorField }
+      ? {
+        kind: "orchestrator" as const, name: coordinator.name, detail: coordinator.execution.model,
+        providerId: coordinator.execution.providerId,
+        ...(coordinator.execution.reasoningLevel ? { reasoningLevel: coordinator.execution.reasoningLevel } : {}),
+        ...colorField,
+      }
       : team ? { kind: "team" as const, name: team.name, detail: team.orchestrator.name, ...colorField } : undefined;
     const member = assignment?.member ?? team?.orchestrator;
     if (!member || !assignedTeam) return profile ? { profile } : null;
@@ -722,9 +730,14 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       ? (savedTeam ? savedTeam.badgeColor : team?.badgeColor ?? assignment?.color)
       : (savedWorker ? savedWorker.badgeColor : assignment?.color);
     const [execution, topic] = await Promise.all([
-      assignment?.model ? null : threads.defaultExecutionOptions({ threadId, signal }),
+      assignment?.model && assignment.reasoningLevel !== undefined ? null : threads.defaultExecutionOptions({ threadId, signal }),
       assignment && thread.title === assignmentLabel ? legacyAssignmentTopic(threadId, signal) : undefined,
     ]);
+    const leadExecution = teamLead ? team?.orchestrator.execution : undefined;
+    const model = assignment?.model || execution?.model || leadExecution?.model || null;
+    const reasoningLevel = assignment?.reasoningLevel
+      ?? (execution?.model === model ? execution.reasoningLevel : undefined)
+      ?? (leadExecution?.model === model ? leadExecution.reasoningLevel : undefined);
     return {
       ...(topic ? { topic } : {}),
       ...(profile ? { profile } : {}),
@@ -732,7 +745,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         name: member.name,
         team: assignedTeam.name,
         role,
-        model: assignment?.model || execution?.model || (teamLead ? team?.orchestrator.execution.model ?? null : null),
+        model,
+        ...(reasoningLevel ? { reasoningLevel } : {}),
         ...(agentColor ? { color: agentColor } : {}),
       },
     };
@@ -868,7 +882,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
           parentNotifications: managed ? "off" : "auto",
           pluginMetadata: {
             ...workerMetadata({
-              ...usageAssignment, model: execution.model, ...(reserves?.length ? { reserves } : {}),
+              ...usageAssignment, model: execution.model, reasoningLevel: execution.reasoningLevel,
+              ...(reserves?.length ? { reserves } : {}),
               ...(managed ? { managedNotifications: true } : {}),
             }, projectId, parentId),
           },
@@ -1033,7 +1048,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
           pluginMetadata: {
             agentTeam: { ...binding, signature: sign(binding).toString("hex") },
             ...workerMetadata({
-              ...usageAssignment, model: execution.model, ...(managed ? { managedNotifications: true } : {}),
+              ...usageAssignment, model: execution.model, reasoningLevel: execution.reasoningLevel,
+              ...(managed ? { managedNotifications: true } : {}),
             }, projectId, parentId),
           },
           input: [...startupContext, { type: "text", mentions: [], text: task }],
