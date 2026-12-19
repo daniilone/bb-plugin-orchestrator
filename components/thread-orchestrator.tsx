@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   experimental_useRpcQuery as useRpcQuery,
@@ -6,7 +6,6 @@ import {
   useBbNavigate,
   useComposer,
   useRpc,
-  useSdk,
   type ComposerDraftSnapshot,
   type ComposerMention,
   type ComposerSelection,
@@ -15,6 +14,7 @@ import {
 import { agentTeamRpc, type AgentTeam, type MainOrchestrator, type ThreadAgentSummary } from "@/lib/agent-team-contract";
 import { draftProfileItem, draftProfileProvider, readDraftProfileItem } from "@/lib/agent-thread-launch";
 import { usePortalScopeProps } from "@/lib/portal-scope";
+import { useProjectWorkspacePluginEnabled } from "@/lib/project-workspace-extension";
 import { hasAvailableTeam, OrchestratorComposition, profileLabel, TeamComposition, useAgentTeams, useMainOrchestrators } from "./thread-team";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -184,11 +184,46 @@ function DraftButton({ projectId }: { projectId?: string }) {
   </>;
 }
 
+const PROJECT_WORKSPACE_PATH_RE = /^\/plugins\/project-workspace(?:\/|$)/;
+
+function isProjectWorkspaceLocation(win: Window | null | undefined): boolean {
+  try {
+    return PROJECT_WORKSPACE_PATH_RE.test(win?.location?.pathname ?? "");
+  } catch {
+    return false;
+  }
+}
+
+function useIsInsideProjectWorkspace() {
+  const probeRef = useRef<HTMLSpanElement>(null);
+  const [inWorkspace, setInWorkspace] = useState<boolean | null>(() =>
+    typeof window !== "undefined" && isProjectWorkspaceLocation(window) ? true : null,
+  );
+
+  useLayoutEffect(() => {
+    const element = probeRef.current;
+    const matched = Boolean(element?.closest('[data-bb-plugin="project-workspace"]'))
+      || isProjectWorkspaceLocation(element?.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null));
+    setInWorkspace(matched);
+  }, []);
+
+  return { inWorkspace, probeRef };
+}
+
 export function ThreadOrchestratorButton() {
   const composer = useComposer();
+  const pluginId = usePluginId();
+  const { inWorkspace, probeRef } = useIsInsideProjectWorkspace();
+  const projectId = composer.scope.kind === "new-thread" || composer.scope.kind === "thread"
+    ? composer.scope.projectId ?? undefined
+    : undefined;
+  const enabledInWorkspace = useProjectWorkspacePluginEnabled(pluginId, { projectId });
+
+  if (inWorkspace === null) return <span ref={probeRef} hidden />;
+  if (!inWorkspace || !enabledInWorkspace) return null;
+
   if (composer.scope.kind === "new-thread") {
-    const { projectId } = composer.scope;
-    return <DraftButton key={composer.key + ":" + projectId} projectId={projectId ?? undefined} />;
+    return <DraftButton key={composer.key + ":" + projectId} projectId={projectId} />;
   }
   if (composer.scope.kind !== "thread") return null;
   return <ThreadButton key={composer.key} scope={composer.scope} composerKey={composer.key} />;
@@ -303,7 +338,7 @@ function ProfileMenu({ projectId, selection, more, close }: MenuProps) {
               }}>{label}</Button>
           ))}
         </div>
-        <ProfileSettingsButton projectId={projectId} close={close} />
+        <ProfileSettingsButton close={close} />
       </div>
       <div role="tabpanel" id={menuId + "-profiles"} aria-labelledby={menuId + tab}
         className="max-h-[min(16rem,40dvh)] space-y-1 overflow-y-auto overscroll-contain p-1.5 [contain:inline-size]" aria-busy={selection.saving}>
@@ -352,41 +387,35 @@ function ProfileMenu({ projectId, selection, more, close }: MenuProps) {
   );
 }
 
-function ProfileSettingsButton({ projectId, close }: { projectId: string; close: () => void }) {
+function ProfileSettingsButton({ close }: { close: () => void }) {
   const navigate = useBbNavigate();
-  const sdk = useSdk();
-  const [workspaceAvailable, setWorkspaceAvailable] = useState<boolean>();
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void sdk.plugins.list({ signal: controller.signal }).then(({ plugins }) => {
-      if (!controller.signal.aborted) {
-        setWorkspaceAvailable(plugins.some((plugin) => plugin.id === "project-workspace" && plugin.enabled &&
-          plugin.status === "running" && plugin.app.bundle?.compatible === true));
-      }
-    }).catch(() => {
-      if (!controller.signal.aborted) setWorkspaceAvailable(false);
-    });
-    return () => controller.abort();
-  }, [sdk]);
-
-  const icon = <Icon name="Settings" aria-hidden="true" />;
-  if (workspaceAvailable) {
-    return <Button asChild size="icon" variant="ghost" className="size-8 shrink-0">
-      <a aria-label="Manage profiles" title="Manage profiles"
-        href={`/plugins/project-workspace/workspace/project/${encodeURIComponent(projectId)}/agents`}>{icon}</a>
-    </Button>;
-  }
-  return <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0"
-    aria-label="Manage profiles" title="Manage profiles" disabled={workspaceAvailable === undefined}
-    onClick={() => { close(); navigate.toPluginPanel("orchestrator", { subPath: `project/${projectId}` }); }}>{icon}</Button>;
+  return (
+    <Button
+      type="button"
+      size="icon"
+      variant="ghost"
+      className="size-8 shrink-0"
+      aria-label="Manage profiles"
+      title="Manage profiles"
+      onClick={() => {
+        close();
+        navigate.experimental_toSettings();
+      }}
+    >
+      <Icon name="Settings" aria-hidden="true" />
+    </Button>
+  );
 }
 
 export function OrchestratorDetailsDialog() {
   const composer = useComposer();
+  const pluginId = usePluginId();
   const details = useDetails(composer.key);
+  const projectId = composer.scope.kind === "thread" ? composer.scope.projectId : undefined;
+  const enabledInWorkspace = useProjectWorkspacePluginEnabled(pluginId, { projectId });
   if (composer.scope.kind !== "thread") return null;
-  if (!details) return null;
+  if (!details || !enabledInWorkspace) return null;
   return <ThreadDialog scope={composer.scope} details={details} close={() => showDetails(composer.key, null)} />;
 }
 
@@ -421,7 +450,7 @@ function DetailsContent({ projectId, selection, details, close }: ProfileDialogP
         <Icon name={orchestratorIcon} className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <DialogTitle className="min-w-0 flex-1 break-words text-base">Orchestrator</DialogTitle>
         <DialogDescription className="sr-only">Review the roles and instructions in this profile.</DialogDescription>
-        <ProfileSettingsButton projectId={projectId} close={close} />
+        <ProfileSettingsButton close={close} />
         <DialogClose asChild>
           <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0" aria-label="Close Orchestrator" title="Close Orchestrator">
             <Icon name="X" aria-hidden="true" />

@@ -1,65 +1,54 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   definePluginApp,
   experimental_NewThreadComposer as NewThreadComposer,
   useBbNavigate,
-  useRpc,
   useSdk,
   type NewThreadRequest,
 } from "@get-bb/plugin-sdk/app";
+import { OrchestratorPluginProvider, useOrchestratorRpc } from "./components/orchestrator-rpc";
 import { ProjectAgents } from "./components/project-agents";
 import { Button } from "./components/ui/button";
-import { OrchestratorDetailsDialog, OrchestratorProfileMenu, ThreadOrchestratorButton, orchestratorIcon, orchestratorPopupId } from "./components/thread-orchestrator";
+import { OrchestratorDetailsDialog, ThreadOrchestratorButton, orchestratorIcon } from "./components/thread-orchestrator";
 import { ThreadTeamChatBar, ThreadTeamChatTab, teamChatTabId, useTeamChatVisible } from "./components/thread-team-chat";
 import { NewThreadProfilePicker, selectedOrchestratorId, useAgentTeams, useMainOrchestrators } from "./components/thread-team";
-import { errorMessage } from "./components/utils";
 import { agentThreadLaunchRpc } from "./lib/agent-thread-launch";
+import { registerProjectWorkspaceExtension, type WorkspaceTabContext } from "./lib/project-workspace-extension";
 const panelPath = "orchestrator";
+
+function OrchestratorSettings() {
+  const navigate = useBbNavigate();
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 justify-end px-3 py-2">
+        <Button size="sm" variant="outline" onClick={() => navigate.toPluginPanel(panelPath, { subPath: "new" })}>
+          New agent thread
+        </Button>
+      </div>
+      <ProjectAgents />
+    </div>
+  );
+}
 
 function OrchestratorPage({ subPath }: { subPath: string }) {
   const navigate = useBbNavigate();
-  const sdk = useSdk();
   const compose = subPath === "new" || subPath.startsWith("new/");
-  const initialProject = /^(?:project|new)\/([a-zA-Z0-9_-]+)$/.exec(subPath)?.[1];
-  const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
-  const [error, setError] = useState<string>();
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void sdk.projects.list({ includePersonal: true, signal: controller.signal }).then(setProjects).catch((cause) => {
-      if (!controller.signal.aborted) setError(errorMessage(cause));
-    });
-    return () => controller.abort();
-  }, [sdk]);
 
   return (
     <main className="flex h-full min-h-0 flex-col">
       <header className="flex flex-wrap items-center gap-3 border-b border-border p-3">
         <h1 className="mr-auto text-lg font-semibold">{compose ? "New agent thread" : "Orchestrator"}</h1>
-        <label className="flex items-center gap-2 text-sm">
-          Profile scope
-          <select className="rounded-md border border-input bg-background p-1.5" value={initialProject ?? ""}
-            onChange={({ target }) => navigate.toPluginPanel(panelPath, {
-              subPath: target.value ? `${compose ? "new" : "project"}/${target.value}` : compose ? "new" : "",
-            })}>
-            <option value="">Global library</option>
-            {initialProject && !projects.some(({ id }) => id === initialProject) ? <option value={initialProject}>{initialProject}</option> : null}
-            {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-          </select>
-        </label>
-        <Button size="sm" variant="outline" onClick={() => navigate.toPluginPanel(panelPath, {
-          subPath: compose ? initialProject ? `project/${initialProject}` : "" : initialProject ? `new/${initialProject}` : "new",
-        })}>{compose ? "Manage profiles" : "New agent thread"}</Button>
+        {compose ? <Button size="sm" variant="outline" onClick={() => navigate.experimental_toSettings()}>Manage profiles</Button> : null}
       </header>
-      {error ? <p className="p-3 text-sm text-destructive" role="alert">{error}</p> : null}
-      {compose ? <AgentComposer key={initialProject} projectId={initialProject} /> : <ProjectAgents key={initialProject} projectId={initialProject} />}
+      {compose ? <AgentComposer /> : <OrchestratorSettings />}
     </main>
   );
 }
 
 function AgentComposer({ projectId }: { projectId?: string }) {
   const sdk = useSdk();
-  const rpc = useRpc<typeof agentThreadLaunchRpc>();
+  const rpc = useOrchestratorRpc(agentThreadLaunchRpc);
   const navigate = useBbNavigate();
   const { teams, error: teamsError, reload: reloadTeams } = useAgentTeams(projectId);
   const { orchestrators, error: orchestratorsError, reload: reloadOrchestrators } = useMainOrchestrators(projectId);
@@ -95,8 +84,41 @@ function AgentComposer({ projectId }: { projectId?: string }) {
   );
 }
 
+function WorkspaceSpaceOrchestratorTab({
+  pluginId,
+  backingProjectId,
+  scopeName,
+}: WorkspaceTabContext & { pluginId: string }) {
+  if (!backingProjectId) {
+    return (
+      <div className="p-4 text-sm text-muted-foreground">
+        Orchestrator profiles require a space backing project.
+      </div>
+    );
+  }
+
+  return (
+    <OrchestratorPluginProvider pluginId={pluginId}>
+      <div className="flex h-full min-h-0 flex-1 flex-col">
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+          <h2 className="text-sm font-semibold">Orchestrator — {scopeName}</h2>
+        </header>
+        <ProjectAgents key={backingProjectId} projectId={backingProjectId} />
+      </div>
+    </OrchestratorPluginProvider>
+  );
+}
+
 export default definePluginApp((app) => {
-  app.slots.navPanel({ id: "orchestrator", title: "Orchestrator", icon: orchestratorIcon, path: panelPath, component: OrchestratorPage });
+  app.slots.settingsSection({ id: "orchestrator", component: OrchestratorSettings });
+  app.slots.navPanel({
+    id: "orchestrator",
+    title: "Orchestrator",
+    icon: orchestratorIcon,
+    path: panelPath,
+    component: OrchestratorPage,
+    experimental_hideFromNavigation: true,
+  });
   app.slots.experimental_tab({
     context: { kind: "thread" },
     availability: "fixed",
@@ -116,13 +138,32 @@ export default definePluginApp((app) => {
     id: "existing-thread", scopes: ["thread"],
     actions: [{ id: "open-orchestrator", component: ThreadOrchestratorButton }],
     banners: [{ id: "orchestrator-dialog", chrome: "bare", component: OrchestratorDetailsDialog }],
-    experimental_popups: [{ id: orchestratorPopupId, label: "Orchestrator", component: OrchestratorProfileMenu }],
-    plusMenu: [{ id: "orchestrator", label: "Orchestrator", icon: orchestratorIcon, run: ({ composer }) => {
-      if (composer.scope.kind === "thread") composer.experimental_openPopup(orchestratorPopupId);
-    } }],
   });
   app.composer.customize({
     id: "new-thread", scopes: ["new-thread"],
     actions: [{ id: "open-orchestrator", component: ThreadOrchestratorButton }],
+  });
+  app.contentScripts.register({
+    id: "register-workspace-extension",
+    mount({ pluginId }) {
+      function BoundWorkspaceSpaceOrchestratorTab(ctx: WorkspaceTabContext) {
+        return <WorkspaceSpaceOrchestratorTab {...ctx} pluginId={pluginId} />;
+      }
+      return registerProjectWorkspaceExtension({
+        pluginId,
+        name: "Orchestrator",
+        description: "Configure space agent teams and coordinators, and select orchestrator profiles in Project Workspace chats.",
+        tabs: [
+          {
+            id: "orchestrator",
+            title: "Orchestrator",
+            icon: orchestratorIcon,
+            description: "Configure agent teams and coordinators for this space.",
+            scopes: ["space"],
+            component: BoundWorkspaceSpaceOrchestratorTab,
+          },
+        ],
+      });
+    },
   });
 });

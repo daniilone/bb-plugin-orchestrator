@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
-import { fireEvent, waitFor, within } from "@testing-library/react";
-import type { ExperimentalThread, PluginBrowserBbSdk } from "@get-bb/plugin-sdk/app";
+import { act, fireEvent, waitFor } from "@testing-library/react";
+import type { ExperimentalThread } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { agentTeamRpc } from "../lib/agent-team-contract";
+import {
+  WORKSPACE_EXTENSIONS_SYMBOL,
+  type WorkspaceExtensionRegistration,
+  type WorkspaceTabContext,
+} from "../lib/project-workspace-extension";
 
 const projectId = "proj_agent_test";
+const spaceBackingProjectId = "proj_space_backing";
 const teamId = "ff757bae-10c0-4b16-bfaa-2627fca8e44b";
 const reviewTeam = {
   id: teamId,
@@ -24,167 +30,273 @@ const reviewTeam = {
   }],
 };
 const loadApp = () => loadPluginApp(() => import("../app"));
-const profileReadContract = {
-  agent_teams_list: agentTeamRpc.agent_teams_list,
-  agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
-};
 
-it("attaches the selected profile to the native draft for its current project", async () => {
+function installWorkspaceRegistryMock(initial: {
+  enabledGlobal?: boolean;
+  disabledProjects?: string[];
+} = {}) {
+  let enabledGlobal = initial.enabledGlobal ?? true;
+  let disabledProjects = new Set(initial.disabledProjects ?? []);
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
+  (globalThis as Record<symbol, unknown>)[WORKSPACE_EXTENSIONS_SYMBOL] = {
+    version: 1,
+    registerExtension: () => () => {},
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    isPluginEnabled: (_pluginId: string, target?: { projectId?: string | null }) => {
+      if (!enabledGlobal) return false;
+      if (target?.projectId && disabledProjects.has(target.projectId)) return false;
+      return true;
+    },
+  };
+  return {
+    setGlobalEnabled(next: boolean) {
+      enabledGlobal = next;
+      notify();
+    },
+    setDisabledProjects(projectIds: string[]) {
+      disabledProjects = new Set(projectIds);
+      notify();
+    },
+  };
+}
+
+afterEach(() => {
+  delete (globalThis as Record<symbol, unknown>)[WORKSPACE_EXTENSIONS_SYMBOL];
+  window.history.replaceState(null, "", "/");
+});
+
+it("hides the composer Orchestrator button outside Project Workspace and does not add a global plusMenu item", async () => {
   const app = await loadApp();
-  const draft = app.composerCustomizations.find(({ scopes }) => scopes?.includes("new-thread"))!;
-  expect(draft.banners).toBeUndefined();
-  const slot = renderSlot<Record<string, never>, typeof profileReadContract>(draft.actions![0], {}, {
-    experimental_rpcContract: profileReadContract,
+  const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"));
+  const draft = app.composerCustomizations.find(({ scopes }) => scopes?.includes("new-thread"));
+  expect(existing).toBeDefined();
+  expect(draft).toBeDefined();
+  expect(existing?.plusMenu).toBeUndefined();
+  expect(draft?.plusMenu).toBeUndefined();
+
+  window.history.replaceState(null, "", "/threads/thr_native");
+  const nativeThreadSlot = renderSlot(existing!.actions![0], {}, {
+    context: { projectId, threadId: "thr_native" },
+  });
+  try {
+    expect(nativeThreadSlot.queryByRole("button", { name: /Orchestrator/i })).toBeNull();
+    expect(nativeThreadSlot.container.innerHTML).toBe("");
+  } finally {
+    nativeThreadSlot.lifecycle.unmount();
+  }
+
+  const nativeDraftSlot = renderSlot(draft!.actions![0], {}, {
     context: { projectId },
-    composer: { text: "Review the changes" },
-    sdk: { plugins: { list: async () => ({ plugins: [] }) } },
+  });
+  try {
+    expect(nativeDraftSlot.queryByRole("button", { name: /Orchestrator/i })).toBeNull();
+    expect(nativeDraftSlot.container.innerHTML).toBe("");
+  } finally {
+    nativeDraftSlot.lifecycle.unmount();
+  }
+});
+
+it("shows the composer Orchestrator button in Project Workspace when enabled and navigates its gear button to Orchestrator settings", async () => {
+  installWorkspaceRegistryMock({ enabledGlobal: true });
+  const app = await loadApp();
+  const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!;
+  const draft = app.composerCustomizations.find(({ scopes }) => scopes?.includes("new-thread"))!;
+  const threadContract = {
+    agent_teams_list: agentTeamRpc.agent_teams_list,
+    agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
+    agent_thread_selection: agentTeamRpc.agent_thread_selection,
+  };
+
+  for (const path of [
+    `/plugins/project-workspace/workspace/project/${projectId}/thread/thr_proj`,
+    `/plugins/project-workspace/workspace/environment/wenv_1/thread/thr_env`,
+    `/plugins/project-workspace/workspace/space/spc_1/thread/thr_space`,
+  ]) {
+    window.history.replaceState(null, "", path);
+    const slot = renderSlot<Record<string, never>, typeof threadContract>(existing.actions![0], {}, {
+      context: { projectId, threadId: "thr_ws" },
+      experimental_rpcContract: threadContract,
+      rpc: {
+        agent_teams_list: () => [reviewTeam],
+        agent_orchestrators_list: () => [],
+        agent_thread_selection: () => ({ profile: null, active: false }),
+      },
+    });
+    try {
+      const button = slot.getByRole("button", { name: "Orchestrator" });
+      fireEvent.click(button);
+      const gear = await slot.findByRole("button", { name: "Manage profiles" });
+      fireEvent.click(gear);
+      expect(slot.inspection.navigateCalls).toContainEqual({
+        method: "experimental_toSettings",
+        target: undefined,
+      });
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  }
+
+  // Also detects Project Workspace via [data-bb-plugin="project-workspace"] DOM ancestor on new-thread composers.
+  window.history.replaceState(null, "", "/");
+  const { component: DraftAction } = draft.actions![0];
+  const domSlot = renderSlot({
+    component: () => (
+      <div data-bb-plugin="project-workspace">
+        <DraftAction />
+      </div>
+    ),
+  }, {}, {
+    context: { projectId },
+  });
+  try {
+    expect(await domSlot.findByRole("button", { name: "Orchestrator" })).toBeTruthy();
+  } finally {
+    domSlot.lifecycle.unmount();
+  }
+});
+
+it("hides the composer Orchestrator button when disabled globally or in the project's space and reacts live to toggles", async () => {
+  const workspaceRegistry = installWorkspaceRegistryMock({ enabledGlobal: false });
+  const app = await loadApp();
+  const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!;
+  const threadContract = {
+    agent_teams_list: agentTeamRpc.agent_teams_list,
+    agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
+    agent_thread_selection: agentTeamRpc.agent_thread_selection,
+  };
+
+  window.history.replaceState(null, "", `/plugins/project-workspace/workspace/project/${projectId}/thread/thr_proj`);
+  const slot = renderSlot<Record<string, never>, typeof threadContract>(existing.actions![0], {}, {
+    context: { projectId, threadId: "thr_ws" },
+    experimental_rpcContract: threadContract,
     rpc: {
-      agent_teams_list: ({ projectId: requestedProject }) => requestedProject === projectId ? [reviewTeam] : [],
+      agent_teams_list: () => [reviewTeam],
       agent_orchestrators_list: () => [],
+      agent_thread_selection: () => ({ profile: null, active: false }),
     },
   });
   try {
-    const button = slot.getByRole("button", { name: "Orchestrator" });
-    expect(slot.queryByRole("combobox")).toBeNull();
-    fireEvent.click(button);
-    const tabs = slot.getAllByRole("tab");
-    expect(tabs.map((tab) => tab.textContent)).toEqual(["Teams", "Orchestrators"]);
-    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
-    fireEvent.click(await slot.findByRole("button", { name: "Details for Review team" }));
-    fireEvent.click(await slot.findByRole("button", { name: "Select profile" }));
-    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-    expect(slot.inspection.composer.submits).toEqual([]);
-    expect(slot.inspection.composer.selection).toMatchObject({ providerId: "codex", model: reviewTeam.orchestrator.execution.model });
-    fireEvent.click(slot.getByRole("button", { name: "Orchestrator: Review team" }));
-    await slot.findByRole("button", { name: "Review team" });
-    expect(slot.queryByRole("button", { name: "Start with profile" })).toBeNull();
-    expect(slot.inspection.composer.draft.mentions).toMatchObject([{
-      kind: "plugin", provider: "draft-profile", id: `${projectId}/team/${teamId}`, label: "Review team",
-    }]);
-    expect(slot.inspection.composer.draft.text).toContain("Review the changes");
-    await slot.behavior.setComposerScope({ kind: "new-thread", projectId: "proj_other" });
-    expect(slot.getByRole("button", { name: "Orchestrator" }).getAttribute("aria-expanded")).toBe("false");
-    await waitFor(() => expect(slot.inspection.composer.draft.mentions).toEqual([]));
-    expect(slot.inspection.composer.draft.text).toBe("Review the changes");
-    fireEvent.click(slot.getByRole("button", { name: "Orchestrator" }));
-    const settings = slot.getByRole("button", { name: "Manage profiles" }) as HTMLButtonElement;
-    await waitFor(() => expect(settings.disabled).toBe(false));
-    fireEvent.click(settings);
-    expect(slot.inspection.navigateCalls).toContainEqual({
-      method: "toPluginPanel", path: "orchestrator", options: { subPath: "project/proj_other" },
-    });
+    // Disabled globally -> hidden.
+    expect(slot.queryByRole("button", { name: /Orchestrator/i })).toBeNull();
+
+    // Enable globally -> appears immediately.
+    act(() => workspaceRegistry.setGlobalEnabled(true));
+    expect(slot.getByRole("button", { name: "Orchestrator" })).toBeTruthy();
+
+    // Disable for this project's space -> disappears immediately.
+    act(() => workspaceRegistry.setDisabledProjects([projectId]));
+    expect(slot.queryByRole("button", { name: /Orchestrator/i })).toBeNull();
+
+    // Re-enable for this project's space -> reappears.
+    act(() => workspaceRegistry.setDisabledProjects([]));
+    expect(slot.getByRole("button", { name: "Orchestrator" })).toBeTruthy();
   } finally {
     slot.lifecycle.unmount();
   }
 });
 
-it("filters profiles, previews details and clears the selected profile when turned off", async () => {
+it("registers the Project Workspace extension with a space-only Orchestrator tab", async () => {
   const app = await loadApp();
-  const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!;
-  const { component: Action } = existing.actions![0];
-  const { component: Banner } = existing.banners![0];
-  const panelContract = {
-    ...profileReadContract,
-    agent_thread_selection: agentTeamRpc.agent_thread_selection,
-    agent_thread_set_active: agentTeamRpc.agent_thread_set_active,
-    agent_thread_set: agentTeamRpc.agent_thread_set,
+  const script = app.contentScripts.find(({ id }) => id === "register-workspace-extension");
+  expect(script).toBeDefined();
+  if (!script) throw new Error("Expected register-workspace-extension content script");
+
+  // 1. Before Project Workspace loads: queues extension registration in pending buffer and cleans up on dispose.
+  const controller1 = new AbortController();
+  const disposeQueued = script.mount({
+    pluginId: "orchestrator",
+    generation: 1,
+    signal: controller1.signal,
+  } as Parameters<typeof script.mount>[0]);
+  const queued = (globalThis as Record<symbol, unknown>)[WORKSPACE_EXTENSIONS_SYMBOL] as {
+    version: number;
+    pending: Array<{ kind: string; registration: WorkspaceExtensionRegistration; disposed: boolean }>;
   };
-  let current: { id: string; name: string } | null = null;
-  let active = false;
-  const slot = renderSlot<Record<string, never>, typeof panelContract>({
-    component: () => <><Action /><Banner /></>,
-  }, {}, {
-    context: { projectId, threadId: "thr_agent_test" },
-    sdk: { plugins: { list: async () => ({
-      plugins: [{
-        id: "project-workspace", enabled: true, status: "running", app: { bundle: { compatible: true } },
-      }],
-    }) as Awaited<ReturnType<PluginBrowserBbSdk["plugins"]["list"]>> } },
-    experimental_rpcContract: panelContract,
-    rpc: {
-      agent_teams_list: () => [{ ...reviewTeam, scope: "global" }],
-      agent_orchestrators_list: () => [],
-      agent_thread_selection: () => ({ profile: current, active }),
-      agent_thread_set_active: (input) => {
-        active = input.active;
-        return { profile: current, active };
+  expect(queued?.version).toBe(1);
+  expect(queued?.pending).toHaveLength(1);
+  expect(queued.pending[0].kind).toBe("extension");
+  expect(queued.pending[0].registration).toMatchObject({
+    pluginId: "orchestrator",
+    name: "Orchestrator",
+    tabs: [expect.objectContaining({ id: "orchestrator", title: "Orchestrator", scopes: ["space"] })],
+  });
+  expect(typeof disposeQueued).toBe("function");
+  if (typeof disposeQueued === "function") disposeQueued();
+  expect(queued.pending).toHaveLength(0);
+
+  // 2. After Project Workspace loads: registers via registerExtension and routes RPCs to orchestrator for space scope.
+  const registered: WorkspaceExtensionRegistration[] = [];
+  const disposeSpy = vi.fn();
+  (globalThis as Record<symbol, unknown>)[WORKSPACE_EXTENSIONS_SYMBOL] = {
+    version: 1,
+    registerExtension(registration: WorkspaceExtensionRegistration) {
+      registered.push(registration);
+      return disposeSpy;
+    },
+  };
+
+  const controller2 = new AbortController();
+  const disposeActive = script.mount({
+    pluginId: "orchestrator",
+    generation: 2,
+    signal: controller2.signal,
+  } as Parameters<typeof script.mount>[0]);
+  expect(registered).toHaveLength(1);
+  expect(registered[0].tabs).toHaveLength(1);
+  expect(registered[0].tabs![0].scopes).toEqual(["space"]);
+
+  const callRpc = vi.fn(async ({ method }: { pluginId: string; method: string }) => {
+    if (method === "agent_teams_list") return [reviewTeam];
+    return [];
+  });
+  const spaceContext: WorkspaceTabContext = {
+    scopeKind: "space",
+    scopeId: "spc_1",
+    scopeName: "Platform",
+    projectId: null,
+    backingProjectId: spaceBackingProjectId,
+    spaceId: "spc_1",
+    environmentId: null,
+  };
+  const tabSlot = renderSlot(
+    { component: registered[0].tabs![0].component },
+    spaceContext,
+    {
+      pluginId: "project-workspace",
+      experimental_rpcContract: {
+        reserve_provider_available: agentTeamRpc.reserve_provider_available,
       },
-      agent_thread_set: (input) => {
-        current = "teamId" in input && input.teamId ? { id: reviewTeam.id, name: reviewTeam.name } : null;
-        active = current !== null;
-        return current;
+      rpc: {
+        reserve_provider_available: () => false,
+      },
+      sdk: {
+        plugins: {
+          callRpc: callRpc as never,
+        },
       },
     },
-  });
+  );
   try {
-    const button = slot.getByRole("button", { name: "Orchestrator" });
-    expect(button.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(button);
-    const popover = await slot.findByRole("dialog", { name: "Orchestrator profiles" });
-    expect(button.getAttribute("aria-expanded")).toBe("true");
-    const settings = await within(popover).findByRole("link", { name: "Manage profiles" });
-    const tabList = within(popover).getByRole("tablist", { name: "Profile type" });
-    expect(settings.parentElement?.firstElementChild).toBe(tabList);
-    const teamsTab = within(tabList).getByRole("tab", { name: "Teams", selected: true });
-    const orchestratorsTab = within(tabList).getByRole("tab", { name: "Orchestrators", selected: false });
-    expect(within(tabList).getAllByRole("tab")).toEqual([teamsTab, orchestratorsTab]);
-    expect(settings.getAttribute("href")).toBe(`/plugins/project-workspace/workspace/project/${projectId}/agents`);
-    expect(slot.container.contains(popover)).toBe(false);
-    fireEvent.keyDown(popover, { key: "Escape" });
-    await waitFor(() => expect(button.getAttribute("aria-expanded")).toBe("false"));
-    fireEvent.click(button);
-    expect((slot.getByRole("switch", { name: "Active" }) as HTMLButtonElement).disabled).toBe(true);
-    await slot.findByRole("button", { name: "Details for Review team (Global)" });
-    const globalFilter = slot.getByRole("switch", { name: "Show global profiles" });
-    expect(globalFilter.nextElementSibling?.contains(slot.getByRole("switch", { name: "Active" }))).toBe(true);
-    expect(globalFilter.getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(globalFilter);
-    expect(slot.queryByRole("button", { name: "Details for Review team (Global)" })).toBeNull();
-    fireEvent.click(globalFilter);
-    fireEvent.click(await slot.findByRole("button", { name: "Details for Review team (Global)" }));
-    const dialog = await slot.findByRole("dialog", { name: "Orchestrator" });
-    expect(slot.container.contains(dialog)).toBe(false);
-    expect(within(dialog).getByRole("navigation", { name: "Profiles" }).nextElementSibling)
-      .toBe(within(dialog).getByRole("region", { name: "Profile details" }));
-    expect((await within(dialog).findByRole("link", { name: "Manage profiles" })).nextElementSibling)
-      .toBe(slot.getByRole("button", { name: "Close Orchestrator" }));
-    expect(slot.getByRole("region", { name: "Profile details" }).textContent).toContain("Reviewer");
-    expect(dialog.querySelector('[aria-label="Selected"]')).toBeNull();
-    expect(current).toBeNull();
-    fireEvent.click(slot.getByRole("button", { name: "Select profile" }));
-    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-    expect(slot.inspection.composer.selection).toMatchObject({ model: reviewTeam.orchestrator.execution.model });
-    fireEvent.click(await slot.findByRole("button", { name: "Orchestrator: Review team" }));
-    expect((await slot.findByRole("button", { name: "Review team (Global)" })).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(slot.getByRole("button", { name: "Details for Review team (Global)" }));
-    const selectedDialog = await slot.findByRole("dialog", { name: "Orchestrator" });
-    expect(selectedDialog.querySelector('[aria-label="Selected"]')).not.toBeNull();
-    expect(within(selectedDialog).queryByRole("button", { name: "Team chat" })).toBeNull();
-    fireEvent.click(slot.getByRole("button", { name: "Close Orchestrator" }));
-    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-
-    fireEvent.click(slot.getByRole("button", { name: "Orchestrator: Review team" }));
-    const activeSwitch = slot.getByRole("switch", { name: "Active" });
-    expect(activeSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(slot.queryByRole("button", { name: "Clear selection" })).toBeNull();
-    fireEvent.click(activeSwitch);
-    await slot.findByRole("button", { name: "Orchestrator" });
-    expect(current).toBeNull();
-    expect(activeSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(activeSwitch.hasAttribute("disabled")).toBe(true);
-    fireEvent.click(slot.getByRole("tab", { name: "Teams" }));
-    expect((await slot.findByRole("button", { name: "Review team (Global)" })).getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(slot.getByRole("button", { name: "Review team (Global)" }));
-    await waitFor(() => expect(slot.getByRole("switch", { name: "Active" }).getAttribute("aria-checked")).toBe("true"));
-    const teamButton = await slot.findByRole("button", { name: "Review team (Global)" });
-    expect(teamButton.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(teamButton);
-    await waitFor(() => expect(teamButton.getAttribute("aria-pressed")).toBe("false"));
-    expect(activeSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(current).toBeNull();
+    expect(await tabSlot.findByText("Review team")).toBeTruthy();
+    expect(tabSlot.getByRole("button", { name: "This space" })).toBeTruthy();
+    expect(tabSlot.getByRole("button", { name: "Global library" })).toBeTruthy();
+    expect(callRpc).toHaveBeenCalledWith(expect.objectContaining({
+      pluginId: "orchestrator",
+      method: "agent_teams_list",
+      input: { projectId: spaceBackingProjectId },
+    }));
   } finally {
-    slot.lifecycle.unmount();
+    tabSlot.lifecycle.unmount();
   }
+
+  if (typeof disposeActive === "function") disposeActive();
+  expect(disposeSpy).toHaveBeenCalledTimes(1);
 });
 
 it("shows a Team chat toggle in the thread header row and renders the Team chat side-panel tab", async () => {

@@ -1,8 +1,9 @@
 import { createContext, useContext, useState, type FormEvent, useEffect } from "react";
-import { experimental_ProviderModelPicker as ProviderModelPicker, experimental_useRpcQuery, useRpc, useSdk, type ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
+import { experimental_ProviderModelPicker as ProviderModelPicker, experimental_useRpcQuery, useSdk, type ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { defaultThreadBadgeColors, type AgentScope, type AgentRole, type AgentTeam, type MainOrchestrator, agentTeamRpc } from "@/lib/agent-team-contract";
+import { useOrchestratorPluginId, useOrchestratorRpc } from "./orchestrator-rpc";
 import { errorMessage } from "./utils";
 import { useAgentTeams, useMainOrchestrators } from "./thread-team";
 
@@ -68,18 +69,24 @@ function TargetScope({ projectId, scope, editable, disabled, onChange }: {
   disabled: boolean;
   onChange: (scope: AgentScope) => void;
 }) {
-  if (!projectId || !editable) return <p className="text-sm text-muted-foreground">{scope === "global" ? "Global profile" : "Project profile"}</p>;
+  if (!projectId || !editable) return <p className="text-sm text-muted-foreground">{scope === "global" ? "Global profile" : "Space profile"}</p>;
   return <label className="block space-y-1 text-sm">
     <span>Save in</span>
     <select value={scope} disabled={disabled} className={fieldClass} onChange={(event) => onChange(event.target.value === "global" ? "global" : "project")}>
-      <option value="project">This project</option>
+      <option value="project">This space</option>
       <option value="global">Global library</option>
     </select>
   </label>;
 }
 
 export function ProjectAgents({ projectId }: { projectId?: string }) {
-  const reserve = experimental_useRpcQuery({ contract: agentTeamRpc, method: "reserve_provider_available", input: null });
+  const pluginId = useOrchestratorPluginId();
+  const reserve = experimental_useRpcQuery({
+    contract: agentTeamRpc,
+    ...(pluginId ? { pluginId } : {}),
+    method: "reserve_provider_available",
+    input: null,
+  });
   const { teams, error, reload } = useAgentTeams(projectId);
   const [tab, setTab] = useState<"teams" | "orchestrators">("teams");
   const [scope, setScope] = useState<AgentScope>(projectId ? "project" : "global");
@@ -87,15 +94,15 @@ export function ProjectAgents({ projectId }: { projectId?: string }) {
   return (
     <ReserveAvailable.Provider value={reserve.data === true}>
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex shrink-0 flex-wrap justify-between gap-2 border-b border-border p-2">
+        <div className="flex shrink-0 flex-col items-start gap-2 border-b border-border p-2">
+          {projectId ? <nav aria-label="Profile scope" className="flex flex-wrap gap-1">
+            <Button size="sm" variant={scope === "project" ? "secondary" : "ghost"} aria-pressed={scope === "project"} onClick={() => setScope("project")}>This space</Button>
+            <Button size="sm" variant={scope === "global" ? "secondary" : "ghost"} aria-pressed={scope === "global"} onClick={() => setScope("global")}>Global library</Button>
+          </nav> : null}
           <nav aria-label="Agent settings" className="flex flex-wrap gap-1">
             <Button size="sm" variant={tab === "teams" ? "secondary" : "ghost"} aria-pressed={tab === "teams"} onClick={() => setTab("teams")}>Teams</Button>
             <Button size="sm" variant={tab === "orchestrators" ? "secondary" : "ghost"} aria-pressed={tab === "orchestrators"} onClick={() => setTab("orchestrators")}>Coordinators</Button>
           </nav>
-          {projectId ? <nav aria-label="Profile scope" className="flex flex-wrap gap-1">
-            <Button size="sm" variant={scope === "project" ? "secondary" : "ghost"} aria-pressed={scope === "project"} onClick={() => setScope("project")}>This project</Button>
-            <Button size="sm" variant={scope === "global" ? "secondary" : "ghost"} aria-pressed={scope === "global"} onClick={() => setScope("global")}>Global library</Button>
-          </nav> : null}
         </div>
         {error !== null ? <div role="alert" className="flex items-center gap-2 p-4 text-sm text-destructive">
           {error}
@@ -192,7 +199,7 @@ function TeamEditor({ projectId, initial, initialScope, fixedScope, existing, on
   onCancel: () => void;
   onChange: (team: AgentTeam | null, scope: AgentScope) => void;
 }) {
-  const rpc = useRpc<typeof agentTeamRpc>();
+  const rpc = useOrchestratorRpc(agentTeamRpc);
   const [draft, setDraft] = useState(initial);
   const [scope, setScope] = useState(initialScope);
   const executionProject = scope === "project" ? projectId : undefined;
@@ -319,7 +326,7 @@ function MainOrchestratorEditor({ projectId, initial, initialScope, template, te
   onChange: (scope: AgentScope) => void;
   onTeamsChange: () => void;
 }) {
-  const rpc = useRpc<typeof agentTeamRpc>();
+  const rpc = useOrchestratorRpc(agentTeamRpc);
   const [scope, setScope] = useState(initialScope);
   const executionProject = scope === "project" ? projectId : undefined;
   const { seed, catalogError } = useProfileExecution(executionProject);
@@ -398,10 +405,10 @@ function MainOrchestratorEditor({ projectId, initial, initialScope, template, te
             const checked = event.currentTarget.checked;
             setDraft((current) => ({ ...current, teamIds: checked ? [...current.teamIds, id] : current.teamIds.filter((teamId) => teamId !== id) }));
           }} />
-          <span>{name} <span className="text-muted-foreground">({teamScope === "global" ? "Global" : "Project"})</span></span>
+          <span>{name} <span className="text-muted-foreground">({teamScope === "global" ? "Global" : "Space"})</span></span>
         </label>)}
         {projectLinks.length > 0 ? <div className="space-y-2 border-t border-border pt-2">
-          <p className="text-muted-foreground">Copy linked project teams to the global library or select existing global teams.</p>
+          <p className="text-muted-foreground">Copy linked space teams to the global library or select existing global teams.</p>
           {projectLinks.map((team) => <Button key={team.id} type="button" size="sm" variant="outline"
             onClick={() => setTeamDraft({ team: copyTeam(team), replaces: team.id })}>Copy {team.name}</Button>)}
         </div> : null}

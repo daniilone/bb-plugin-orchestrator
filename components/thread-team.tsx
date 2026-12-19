@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
-import { useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
-import type { agentTeamRpc, AgentRole, AgentTeam, MainOrchestrator } from "@/lib/agent-team-contract";
+import { agentTeamRpc, type AgentRole, type AgentTeam, type MainOrchestrator } from "@/lib/agent-team-contract";
+import { useOrchestratorRpc } from "./orchestrator-rpc";
 import { errorMessage } from "./utils";
 
 const orchestratorPrefix = "orchestrator:";
@@ -28,7 +28,7 @@ export function profileOptions(teams: readonly AgentTeam[], orchestrators: reado
 }
 
 export function useAgentTeams(projectId?: string) {
-  const rpc = useRpc<typeof agentTeamRpc>();
+  const rpc = useOrchestratorRpc(agentTeamRpc);
   const [teams, setTeams] = useState<AgentTeam[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
@@ -46,7 +46,7 @@ export function useAgentTeams(projectId?: string) {
 }
 
 export function useMainOrchestrators(projectId?: string) {
-  const rpc = useRpc<typeof agentTeamRpc>();
+  const rpc = useOrchestratorRpc(agentTeamRpc);
   const [orchestrators, setOrchestrators] = useState<MainOrchestrator[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
