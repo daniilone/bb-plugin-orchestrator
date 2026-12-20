@@ -21,6 +21,10 @@ export const executionSchema = z.object({
   serviceTier: z.string().min(1).max(128).optional(),
 });
 
+export function requiredProfileModelMessage({ providerId, model }: Pick<z.infer<typeof executionSchema>, "providerId" | "model">) {
+  return `The Orchestrator profile requires ${providerId} / ${model}. Select that specific model in the composer or clear the profile.`;
+}
+
 export const agentRoleSchema = z.object({
   id: z.uuid(),
   name: z.string().trim().min(1).max(80),
@@ -150,7 +154,10 @@ export const agentTeamRpc = defineRpcContract({
   },
   agent_thread_selection: {
     input: threadContext,
-    output: threadSelection,
+    output: threadSelection.extend({
+      parentThreadId: bbId.nullable(),
+      requiredModel: executionSchema.pick({ providerId: true, model: true }).optional(),
+    }),
     tags: ({ threadId }) => [threadBadgesTag(threadId)],
   },
   agent_thread_set_active: {

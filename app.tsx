@@ -152,13 +152,13 @@ export default definePluginApp((app) => {
       return registerProjectWorkspaceExtension({
         pluginId,
         name: "Orchestrator",
-        description: "Configure space agent teams and coordinators, and select orchestrator profiles in Project Workspace chats.",
+        description: "Configure space agent teams and orchestrators, and select orchestrator profiles in Project Workspace chats.",
         tabs: [
           {
             id: "orchestrator",
             title: "Orchestrator",
             icon: orchestratorIcon,
-            description: "Configure agent teams and coordinators for this space.",
+            description: "Configure agent teams and orchestrators for this space.",
             scopes: ["space"],
             component: BoundWorkspaceSpaceOrchestratorTab,
           },

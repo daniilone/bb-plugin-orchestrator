@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import {
-  agentPromptSchema, executionSchema, coordinatorRoleSchema, agentTeamRpc, agentTeamSchema, mainOrchestratorSchema, teamChatPageSchema, teamChatTag,
+  agentPromptSchema, executionSchema, requiredProfileModelMessage, coordinatorRoleSchema, agentTeamRpc, agentTeamSchema, mainOrchestratorSchema, teamChatPageSchema, teamChatTag,
   orchestratorBindingSchema, teamBindingSchema, threadBadgeColorSchema, threadBadgeColorsTag, threadBadgesTag, threadModelTag,
   type AgentRole, type AgentTeam, type OrchestratorBinding, type TeamBinding, type ThreadBadges,
 } from "./agent-team-contract";
@@ -673,7 +673,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     }
     // Reconstruct the provider session on the next send with the new tool list.
     await threads.stop({ threadId });
-    if (execution) {
+    if (execution && thread.parentThreadId === null) {
       await threads.update({ threadId, model: execution.model, reasoningLevel: execution.reasoningLevel || null });
     }
   }
@@ -1300,7 +1300,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
 
     function checkModel({ providerId, model }: Execution) {
       if (requestedExecution.providerId === providerId && requestedExecution.model === model) return null;
-      return { action: "reject" as const, message: `The Orchestrator profile requires ${providerId} / ${model}. Select that model in the composer or clear the profile.` };
+      return { action: "reject" as const, message: requiredProfileModelMessage({ providerId, model }) };
     }
 
     async function checkBoundProfile() {
@@ -1438,7 +1438,10 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       const [thread, metadata] = await Promise.all([
         projectThread(threadId, projectId, signal), threads.getPluginMetadata({ threadId, signal }),
       ]);
-      return readThreadSelection(thread, metadata);
+      const selection = await readThreadSelection(thread, metadata);
+      const role = thread.parentThreadId === null && selection.active ? await profileRole(thread, metadata) : null;
+      const requiredModel = role ? { providerId: role.execution.providerId, model: role.execution.model } : undefined;
+      return { ...selection, parentThreadId: thread.parentThreadId, ...(requiredModel ? { requiredModel } : {}) };
     },
     agent_thread_set_active({ projectId, threadId, active }, { experimental_signal: signal }) {
       return changeThreadProfile(threadId, async () => {

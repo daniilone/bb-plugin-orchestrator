@@ -114,9 +114,9 @@ it("shows the composer Orchestrator button in Project Workspace when enabled and
   };
 
   for (const path of [
-    `/plugins/project-workspace/workspace/project/${projectId}/thread/thr_proj`,
-    `/plugins/project-workspace/workspace/environment/wenv_1/thread/thr_env`,
-    `/plugins/project-workspace/workspace/space/spc_1/thread/thr_space`,
+    `/plugins/bbflow-project-workspace/workspace/project/${projectId}/thread/thr_proj`,
+    `/plugins/bbflow-project-workspace/workspace/environment/wenv_1/thread/thr_env`,
+    `/plugins/bbflow-project-workspace/workspace/space/spc_1/thread/thr_space`,
   ]) {
     window.history.replaceState(null, "", path);
     const slot = renderSlot<Record<string, never>, typeof threadContract>(existing.actions![0], {}, {
@@ -125,7 +125,7 @@ it("shows the composer Orchestrator button in Project Workspace when enabled and
       rpc: {
         agent_teams_list: () => [reviewTeam],
         agent_orchestrators_list: () => [],
-        agent_thread_selection: () => ({ profile: null, active: false }),
+        agent_thread_selection: () => ({ profile: null, active: false, parentThreadId: null }),
       },
     });
     try {
@@ -142,12 +142,12 @@ it("shows the composer Orchestrator button in Project Workspace when enabled and
     }
   }
 
-  // Also detects Project Workspace via [data-bb-plugin="project-workspace"] DOM ancestor on new-thread composers.
+  // Also detects Project Workspace via [data-bb-plugin="bbflow-project-workspace"] DOM ancestor on new-thread composers.
   window.history.replaceState(null, "", "/");
   const { component: DraftAction } = draft.actions![0];
   const domSlot = renderSlot({
     component: () => (
-      <div data-bb-plugin="project-workspace">
+      <div data-bb-plugin="bbflow-project-workspace">
         <DraftAction />
       </div>
     ),
@@ -161,6 +161,92 @@ it("shows the composer Orchestrator button in Project Workspace when enabled and
   }
 });
 
+it.each(["other-model", "profile-model"])("warns before sending when the profile requires a different model (selected: %s)", async (model) => {
+  installWorkspaceRegistryMock();
+  const app = await loadApp();
+  const banner = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!.banners![0];
+  const contract = { agent_thread_selection: agentTeamRpc.agent_thread_selection };
+  const slot = renderSlot<Record<string, never>, typeof contract>(banner, {}, {
+    context: { projectId, threadId: "thr_ws" },
+    composer: { selection: { providerId: "codex", model } },
+    experimental_rpcContract: contract,
+    rpc: {
+      agent_thread_selection: () => ({
+        profile: { id: teamId, name: reviewTeam.name },
+        active: true,
+        parentThreadId: null,
+        requiredModel: { providerId: "codex", model: "profile-model" },
+      }),
+    },
+  });
+  try {
+    await waitFor(() => expect(slot.inspection.rpcCalls).toHaveLength(1));
+    if (model === "other-model") {
+      expect((await slot.findByRole("alert")).textContent).toContain("codex / profile-model");
+    } else {
+      expect(slot.queryByRole("alert")).toBeNull();
+    }
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it.each([null, "thr_parent"])("only applies profile models to a root composer (parent: %s)", async (parentThreadId) => {
+  installWorkspaceRegistryMock();
+  window.history.replaceState(null, "", "/plugins/bbflow-project-workspace");
+  const app = await loadApp();
+  const action = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!.actions![0];
+  const coordinator = {
+    ...reviewTeam.orchestrator,
+    name: "Coordinator",
+    execution: { providerId: "codex", model: "coordinator-model", reasoningLevel: "high" },
+    teamIds: [teamId],
+  };
+  const threadContract = {
+    agent_teams_list: agentTeamRpc.agent_teams_list,
+    agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
+    agent_thread_selection: agentTeamRpc.agent_thread_selection,
+    agent_thread_set: agentTeamRpc.agent_thread_set,
+  };
+  let profile: { id: string; name: string; kind?: "orchestrator" } | null = null;
+  const slot = renderSlot<Record<string, never>, typeof threadContract>(action, {}, {
+    context: { projectId, threadId: "thr_ws" },
+    experimental_rpcContract: threadContract,
+    rpc: {
+      agent_teams_list: () => [reviewTeam],
+      agent_orchestrators_list: () => [coordinator],
+      agent_thread_selection: () => ({ profile, active: !!profile, parentThreadId }),
+      agent_thread_set: (input) => {
+        profile = "orchestratorId" in input
+          ? { id: coordinator.id, name: coordinator.name, kind: "orchestrator" }
+          : { id: teamId, name: reviewTeam.name };
+        return profile;
+      },
+    },
+  });
+  try {
+    fireEvent.click(slot.getByRole("button", { name: "Orchestrator" }));
+    const teamButton = await slot.findByRole("button", { name: reviewTeam.name });
+    await waitFor(() => expect(teamButton.getAttribute("aria-disabled")).toBe("false"));
+    fireEvent.click(teamButton);
+    await waitFor(() => expect(teamButton.getAttribute("aria-pressed")).toBe("true"));
+
+    fireEvent.click(slot.getByRole("tab", { name: "Orchestrators" }));
+    const coordinatorButton = await slot.findByRole("button", { name: coordinator.name });
+    await waitFor(() => expect(coordinatorButton.getAttribute("aria-disabled")).toBe("false"));
+    fireEvent.click(coordinatorButton);
+    await waitFor(() => {
+      expect(coordinatorButton.getAttribute("aria-pressed")).toBe("true");
+      expect(coordinatorButton.getAttribute("aria-disabled")).toBe("false");
+    });
+    expect(slot.inspection.composer.selections.map(({ model }) => model)).toEqual(
+      parentThreadId === null ? [reviewTeam.orchestrator.execution.model, coordinator.execution.model] : [],
+    );
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
 it("hides the composer Orchestrator button when disabled globally or in the project's space and reacts live to toggles", async () => {
   const workspaceRegistry = installWorkspaceRegistryMock({ enabledGlobal: false });
   const app = await loadApp();
@@ -171,14 +257,14 @@ it("hides the composer Orchestrator button when disabled globally or in the proj
     agent_thread_selection: agentTeamRpc.agent_thread_selection,
   };
 
-  window.history.replaceState(null, "", `/plugins/project-workspace/workspace/project/${projectId}/thread/thr_proj`);
+  window.history.replaceState(null, "", `/plugins/bbflow-project-workspace/workspace/project/${projectId}/thread/thr_proj`);
   const slot = renderSlot<Record<string, never>, typeof threadContract>(existing.actions![0], {}, {
     context: { projectId, threadId: "thr_ws" },
     experimental_rpcContract: threadContract,
     rpc: {
       agent_teams_list: () => [reviewTeam],
       agent_orchestrators_list: () => [],
-      agent_thread_selection: () => ({ profile: null, active: false }),
+      agent_thread_selection: () => ({ profile: null, active: false, parentThreadId: null }),
     },
   });
   try {
@@ -210,7 +296,7 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
   // 1. Before Project Workspace loads: queues extension registration in pending buffer and cleans up on dispose.
   const controller1 = new AbortController();
   const disposeQueued = script.mount({
-    pluginId: "orchestrator",
+    pluginId: "bbflow-orchestrator",
     generation: 1,
     signal: controller1.signal,
   } as Parameters<typeof script.mount>[0]);
@@ -222,7 +308,7 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
   expect(queued?.pending).toHaveLength(1);
   expect(queued.pending[0].kind).toBe("extension");
   expect(queued.pending[0].registration).toMatchObject({
-    pluginId: "orchestrator",
+    pluginId: "bbflow-orchestrator",
     name: "Orchestrator",
     tabs: [expect.objectContaining({ id: "orchestrator", title: "Orchestrator", scopes: ["space"] })],
   });
@@ -243,7 +329,7 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
 
   const controller2 = new AbortController();
   const disposeActive = script.mount({
-    pluginId: "orchestrator",
+    pluginId: "bbflow-orchestrator",
     generation: 2,
     signal: controller2.signal,
   } as Parameters<typeof script.mount>[0]);
@@ -268,7 +354,7 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
     { component: registered[0].tabs![0].component },
     spaceContext,
     {
-      pluginId: "project-workspace",
+      pluginId: "bbflow-project-workspace",
       experimental_rpcContract: {
         reserve_provider_available: agentTeamRpc.reserve_provider_available,
       },
@@ -287,7 +373,7 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
     expect(tabSlot.getByRole("button", { name: "This space" })).toBeTruthy();
     expect(tabSlot.getByRole("button", { name: "Global library" })).toBeTruthy();
     expect(callRpc).toHaveBeenCalledWith(expect.objectContaining({
-      pluginId: "orchestrator",
+      pluginId: "bbflow-orchestrator",
       method: "agent_teams_list",
       input: { projectId: spaceBackingProjectId },
     }));
@@ -336,7 +422,7 @@ it("shows a Team chat toggle in the thread header row and renders the Team chat 
   }
 
   const activeRow = renderSlot(headerRow!, { threadId, projectId, environment: null }, {
-    pluginId: "orchestrator",
+    pluginId: "bbflow-orchestrator",
     experimental_rpcContract: chatContract,
     rpc: { agent_team_chat: () => chatPage },
     experimental_panel: { toggleTab: () => true },
@@ -350,7 +436,7 @@ it("shows a Team chat toggle in the thread header row and renders the Team chat 
         closable: false,
         detail: {
           kind: "plugin",
-          pluginId: "orchestrator",
+          pluginId: "bbflow-orchestrator",
           tab: { id: "team-chat", context: { kind: "thread" }, availability: "fixed" },
           params: null,
         },

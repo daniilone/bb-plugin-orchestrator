@@ -20,7 +20,7 @@ export function selectedOrchestratorId(value: string) {
 
 export function profileOptions(teams: readonly AgentTeam[], orchestrators: readonly MainOrchestrator[]) {
   return [
-    { label: "Coordinators", options: orchestrators.map((profile) => ({
+    { label: "Orchestrators", options: orchestrators.map((profile) => ({
       id: orchestratorPrefix + profile.id, name: profileLabel(profile), disabled: !hasAvailableTeam(profile, teams),
     })) },
     { label: "Teams", options: teams.map((profile) => ({ id: profile.id, name: profileLabel(profile), disabled: false })) },
@@ -106,7 +106,7 @@ export function NewThreadProfilePicker({ teams, orchestrators, value, onChange }
 export function OrchestratorComposition({ orchestrator, teams }: { orchestrator: MainOrchestrator; teams: readonly AgentTeam[] }) {
   return (
     <>
-      <RoleDetails role={orchestrator} label="Team coordinator" />
+      <RoleDetails role={orchestrator} label="Orchestrator" />
       <h3 className="text-sm font-semibold">Teams</h3>
       {orchestrator.teamIds.map((teamId) => {
         const linkedTeam = teams.find(({ id, scope }) => id === teamId && (orchestrator.scope !== "global" || scope === "global"));

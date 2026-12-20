@@ -81,12 +81,12 @@ describe("Orchestrator agent teams", () => {
     const profile = { id: team.id, name: team.name };
     const task = { roleId: team.workers[0].id, task: "Review." };
     try {
-      await expect(callRpc("agent_thread_selection", context)).resolves.toEqual({ profile: null, active: false });
+      await expect(callRpc("agent_thread_selection", context)).resolves.toEqual({ profile: null, active: false, parentThreadId: null });
       await expect(callRpc("agent_thread_set_active", { ...context, active: true })).rejects.toThrow(/Select an Orchestrator profile/);
       await callRpc("agent_teams_save", { projectId, team });
       await callRpc("agent_thread_set", { ...context, teamId: team.id });
       await expect(callRpc("agent_thread_set_active", { ...context, active: false })).resolves.toEqual({ profile, active: false });
-      await expect(callRpc("agent_thread_selection", context)).resolves.toEqual({ profile, active: false });
+      await expect(callRpc("agent_thread_selection", context)).resolves.toEqual({ profile, active: false, parentThreadId: null });
       await expect(callRpc("agent_thread_get", context)).resolves.toBeNull();
       await expect(callAgentTool("orchestrator_current_profile", {}, context)).resolves.toContain("No profile");
       await expect(callAgentTool(delegate, task, context)).rejects.toThrow(/no Orchestrator team/);
@@ -617,6 +617,24 @@ describe("Orchestrator agent teams", () => {
       expect(noTeamConfig.instructions ?? "").not.toContain("For every new user request");
       expect(harness.sdk.callsTo("threads.stop")).toHaveLength(3);
       expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(0);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("preserves the model when selecting a profile on a child thread", async () => {
+    const { harness, assignment } = await setup();
+    const { callRpc } = harness.behavior;
+    const team = makeTeam();
+    team.orchestrator.execution.providerId = assignment.providerId;
+    const childContext = { projectId, threadId: childId };
+    try {
+      await callRpc("agent_teams_save", { projectId, team });
+      await callRpc("agent_thread_set", { ...childContext, teamId: team.id });
+      await expect(callRpc("agent_thread_selection", childContext)).resolves.toEqual({
+        profile: { id: team.id, name: team.name }, active: true, parentThreadId: rootId,
+      });
+      expect(harness.sdk.callsTo("threads.update")).toHaveLength(0);
     } finally {
       await harness.lifecycle.dispose();
     }

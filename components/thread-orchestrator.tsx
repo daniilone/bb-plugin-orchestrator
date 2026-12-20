@@ -11,7 +11,7 @@ import {
   type ComposerSelection,
   type PluginComposerScope,
 } from "@get-bb/plugin-sdk/app";
-import { agentTeamRpc, type AgentTeam, type MainOrchestrator, type ThreadAgentSummary } from "@/lib/agent-team-contract";
+import { agentTeamRpc, requiredProfileModelMessage, type AgentTeam, type MainOrchestrator, type ThreadAgentSummary } from "@/lib/agent-team-contract";
 import { draftProfileItem, draftProfileProvider, readDraftProfileItem } from "@/lib/agent-thread-launch";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { useProjectWorkspacePluginEnabled } from "@/lib/project-workspace-extension";
@@ -21,7 +21,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { Icon } from "./ui/icon";
 import { errorMessage } from "./utils";
 
-export const orchestratorIcon = "orchestrator/network";
+export const orchestratorIcon = "bbflow-orchestrator/network";
 export const orchestratorPopupId = "orchestrator-profiles";
 
 type ThreadScope = Extract<PluginComposerScope, { kind: "thread" }>;
@@ -77,7 +77,7 @@ function useThreadSelection({ projectId, threadId }: ThreadScope) {
     try {
       await write();
       await query.refetch();
-      if (profile) {
+      if (profile && query.data?.parentThreadId === null) {
         const { providerId: _provider, ...selection } = profileSelection(profile);
         await composer.setSelection(selection);
       }
@@ -109,7 +109,9 @@ function useThreadSelection({ projectId, threadId }: ThreadScope) {
   return { ...query, saving, writeError: error, setActive, select };
 }
 
-type Selection = Pick<ReturnType<typeof useThreadSelection>, "data" | "saving" | "error" | "writeError" | "setActive" | "select">;
+type Selection = Pick<ReturnType<typeof useThreadSelection>, "saving" | "error" | "writeError" | "setActive" | "select"> & {
+  data?: { active: boolean; profile: ThreadAgentSummary };
+};
 type MenuProps = { projectId: string; selection: Selection; more: (details: ProfileDetails) => void; close: () => void };
 
 function withoutDraftMarker(draft: ComposerDraftSnapshot, marker: ComposerMention | undefined) {
@@ -184,7 +186,7 @@ function DraftButton({ projectId }: { projectId?: string }) {
   </>;
 }
 
-const PROJECT_WORKSPACE_PATH_RE = /^\/plugins\/project-workspace(?:\/|$)/;
+const PROJECT_WORKSPACE_PATH_RE = /^\/plugins\/bbflow-project-workspace(?:\/|$)/;
 
 function isProjectWorkspaceLocation(win: Window | null | undefined): boolean {
   try {
@@ -202,7 +204,7 @@ function useIsInsideProjectWorkspace() {
 
   useLayoutEffect(() => {
     const element = probeRef.current;
-    const matched = Boolean(element?.closest('[data-bb-plugin="project-workspace"]'))
+    const matched = Boolean(element?.closest('[data-bb-plugin="bbflow-project-workspace"]'))
       || isProjectWorkspaceLocation(element?.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null));
     setInWorkspace(matched);
   }, []);
@@ -415,8 +417,21 @@ export function OrchestratorDetailsDialog() {
   const projectId = composer.scope.kind === "thread" ? composer.scope.projectId : undefined;
   const enabledInWorkspace = useProjectWorkspacePluginEnabled(pluginId, { projectId });
   if (composer.scope.kind !== "thread") return null;
-  if (!details || !enabledInWorkspace) return null;
-  return <ThreadDialog scope={composer.scope} details={details} close={() => showDetails(composer.key, null)} />;
+  if (!enabledInWorkspace) return null;
+  return <>
+    <RequiredModelWarning scope={composer.scope} />
+    {details ? <ThreadDialog scope={composer.scope} details={details} close={() => showDetails(composer.key, null)} /> : null}
+  </>;
+}
+
+function RequiredModelWarning({ scope: { projectId, threadId } }: { scope: ThreadScope }) {
+  const { selection } = useComposer();
+  const { data } = useRpcQuery({ contract: agentTeamRpc, method: "agent_thread_selection", input: { projectId, threadId } });
+  const required = data?.requiredModel;
+  if (!required || (selection?.providerId === required.providerId && selection?.model === required.model)) return null;
+  return <p role="alert" className="break-words px-3 py-2 text-sm text-destructive">
+    {requiredProfileModelMessage(required)}
+  </p>;
 }
 
 type DialogProps = { details: ProfileDetails | null; close: () => void };
