@@ -299,6 +299,8 @@ describe("Orchestrator agent teams", () => {
       expect(rootConfig.tools.map(({ name }) => name)).toEqual([availableTeams, delegateTeam, followUpTeam, assignmentResult]);
       expect(rootConfig.instructions).toContain("Before assigning a new task or sending a revision to a team, share a short plan");
       expect(rootConfig.instructions).toContain("For every new user request, including short questions and small changes");
+      expect(rootConfig.instructions).toContain("Wait for the final planning result and resolve any remaining blockers before assigning dependent implementation");
+      expect(rootConfig.instructions).toContain("Confirm they have stopped before starting the revision");
       expect(rootConfig.instructions).toContain(`Call ${delegateTeam} for at least one available team when starting new work.`);
       expect(JSON.parse(String(await callAgentTool(availableTeams, {}, context))).teams.map(({ id }: { id: string }) => id))
         .toEqual([build.id, review.id]);
@@ -314,6 +316,8 @@ describe("Orchestrator agent teams", () => {
       for (const [args] of harness.sdk.callsTo("threads.spawn")) expect(args).not.toHaveProperty("title");
       const leadConfig = await configure(buildChat.threadId);
       expect(leadConfig.instructions).toContain("Handle straightforward work yourself");
+      expect(leadConfig.instructions).toContain("Wait for the final planning result and resolve any remaining blockers before assigning dependent implementation");
+      expect(leadConfig.instructions).toContain("If the assignment you received is limited to planning, preserve that limit when delegating");
       expect(leadConfig.tools.map(({ name }) => name).sort())
         .toEqual([...leadTools, completeTeam].sort());
       const buildContext = { projectId, threadId: buildChat.threadId };
@@ -323,7 +327,10 @@ describe("Orchestrator agent teams", () => {
       for (const id of [buildChat.threadId, worker.threadId]) {
         expect(metadata.get(id)).toMatchObject({ usageAssignment: { coordinator: { id: profile.id, name: profile.name } } });
       }
-      expect((await configure(worker.threadId)).tools.map(({ name }) => name).sort()).toEqual([readChat, postChat].sort());
+      const workerConfig = await configure(worker.threadId);
+      expect(workerConfig.tools.map(({ name }) => name).sort()).toEqual([readChat, postChat].sort());
+      expect(workerConfig.instructions).toContain("Start code changes only when the relevant implementation plan or specification is ready");
+      expect(workerConfig.instructions).toContain("Before editing, use the plan or specification supplied by the team lead");
       const fork = makeThreadResponse({ id: "thr_fork", projectId, parentThreadId: buildChat.threadId, originPluginId: pluginId, originKind: "fork" });
       records.set(fork.id, fork);
       metadata.set(fork.id, metadata.get(worker.threadId)!);

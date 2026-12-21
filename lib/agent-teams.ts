@@ -63,6 +63,16 @@ const noAgentTools = { tools: [], skills: [] };
 const rolePreviewLimit = 350;
 const teamSelectionInstructions = "The user selected an Orchestrator team for this thread. You can use its configured workers as needed.";
 const assignmentLanguageInstructions = "Write the task you send to a team or worker, including follow-ups, in the language of the user's request unless the user explicitly asks for a different language. Preserve excerpts, code and identifiers as written. If the user specifies a language for the deliverable, pass that requirement on. If you received the assignment from another agent, carry its language requirements into any further delegation.";
+const implementationReadinessInstructions = [
+  "Start code changes only when the relevant implementation plan or specification is ready. It must settle the expected behavior and scope and describe how to verify the result. A clear existing specification or a short plan for a simple change is enough. Resolve material ambiguities before editing.",
+  "Treat analysis and drafting or revising a plan or specification as planning work. Inspect code and collect evidence during planning. Keep code unchanged until implementation is ready to start. An assignment limited to planning ends with the plan or findings.",
+  "If new findings or instructions invalidate the plan or specification, pause the affected code changes and raise the issue with whoever owns the plan. Resume once the updated plan is ready.",
+].join("\n");
+const implementationDelegationInstructions = [
+  "Apply this rule to your own edits and to all assignments and follow-ups. When a team or worker is developing or revising the relevant plan or specification, explicitly assign planning without code changes. Wait for the final planning result and resolve any remaining blockers before assigning dependent implementation, even if the same team or worker will implement it. A progress update or a delegation outline is insufficient.",
+  "Pass the settled plan or specification, or a reference to its exact revision, and the verification criteria to every implementer. If the assignment you received is limited to planning, preserve that limit when delegating.",
+  "When a plan must change during implementation, send affected teams or workers a direct follow-up to pause code changes. Confirm they have stopped before starting the revision. Resume them with the updated plan and identify which existing changes need rechecking. Keep parallel work limited to tasks independent of the unsettled decisions.",
+].join("\n");
 const coordinatorDelegationInstructions = [
   assignmentLanguageInstructions,
   "For every new user request, including short questions and small changes, successfully delegate at least one concrete part of the request before doing the work yourself or giving a final answer.",
@@ -134,6 +144,8 @@ function orchestratorInstructions(team: AgentTeam, delegated: boolean) {
     teamChatInstructions,
     assignmentCompletionInstructions,
     team.orchestrator.instructions,
+    implementationReadinessInstructions,
+    implementationDelegationInstructions,
     `Delegate through ${delegateTool} using the configured role IDs below. Give each worker a self-contained task and the context it needs. Workers receive their full role instructions.`,
     ...team.workers.map(({ id, name, instructions }) => JSON.stringify({
       id,
@@ -153,6 +165,8 @@ function mainOrchestratorInstructions(orchestrator: AgentRole) {
     "Before assigning a new task or sending a revision to a team, share a short plan with the user in the language of their request unless they ask for another language. Identify the goal, the work to assign, any dependencies, and how you will verify the result. Keep the plan proportional to the task. Continue with the existing plan when an assignment only sends a progress update or report.",
     coordinatorDelegationInstructions,
     orchestrator.instructions,
+    implementationReadinessInstructions,
+    implementationDelegationInstructions,
     `Use ${listTeamsTool} to find the teams available to this profile. Call ${delegateTeamTool} for at least one available team when starting new work. Send the team lead an assignment with the goal, context, constraints, and expected result. Pass along any explicit request to involve a worker. The lead manages its own workers.`,
     `For a clarification or revision to existing work, use ${followUpTeamTool} with the latest assignment ID. Set newRound to true only to start a new round after that assignment has been completed. Keep the newly returned assignment ID for reading its result and sending later revisions.`,
     "Launch independent teams in parallel where useful. Coordinate teams that share a checkout, give them distinct files when editing in parallel, and pass a completed team's evidence to the next team when work depends on it.",
@@ -814,12 +828,22 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       readAssignment(pluginMetadata, project.id, thread.parentThreadId)?.role === "Worker") {
       return {
         tools: workerTools, skills: [],
-        instructions: `Use ${chatReadTool} only when you need more team context. Use ${chatPostTool} for useful intermediate findings or blockers. Your final outcome appears in the shared discussion automatically.`,
+        instructions: [
+          `Use ${chatReadTool} only when you need more team context. Use ${chatPostTool} for useful intermediate findings or blockers. Your final outcome appears in the shared discussion automatically.`,
+          implementationReadinessInstructions,
+          "Before editing, use the plan or specification supplied by the team lead. If it is missing, still in revision, or unclear in a way that affects implementation, ask the lead and keep code unchanged until they resolve it.",
+        ].join("\n"),
       };
     }
     const launch = origin.pluginId === bb.pluginId && origin.kind !== "fork" ? launchSchema.safeParse(pluginMetadata.agentTeamLaunch) : null;
     return launch?.success
-      ? { tools: teamLeadTools, skills: [], instructions: [teamSelectionInstructions, teamDelegationInstructions, teamChatInstructions, assignmentCompletionInstructions, launch.data.instructions].join("\n") }
+      ? {
+        tools: teamLeadTools, skills: [],
+        instructions: [
+          teamSelectionInstructions, teamDelegationInstructions, teamChatInstructions, assignmentCompletionInstructions,
+          launch.data.instructions, implementationReadinessInstructions, implementationDelegationInstructions,
+        ].join("\n"),
+      }
       : noAgentTools;
   });
 
