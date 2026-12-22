@@ -664,7 +664,7 @@ describe("Orchestrator agent teams", () => {
 
     try {
       const initial = await configuration();
-      expect(initial.tools.map(({ name }) => name).sort()).toEqual([profileTool, availableTeams, delegateTeam, followUpTeam, ...leadTools].sort());
+      expect(initial.tools.map(({ name }) => name).sort()).toEqual([profileTool, "orchestrator_available_workers", availableTeams, delegateTeam, followUpTeam, ...leadTools].sort());
       expect(initial.instructions).toContain(profileTool);
       await callRpc("agent_teams_save", { projectId, team: first });
       await callRpc("agent_teams_save", { projectId, team: second });
@@ -774,15 +774,29 @@ describe("Reserve Provider integration", () => {
   const failure = { requestId, failedProvider: "codex", failedModel: "orchestrator-model", reason: "Quota exhausted" };
   const prompt = [{ type: "text", text: "Continue the assignment", mentions: [] }];
 
-  async function setupReserves({ rejectFirstWorker = false } = {}) {
+  async function setupReserves({ rejectFirstWorker = false, flat = false } = {}) {
     type Spawn = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0];
     const calls: Spawn[] = [];
+    let completedStartup = false;
     const metadata = new Map<string, NonNullable<Spawn["pluginMetadata"]>>();
     const started = new Map([[rootId, makeThreadResponse({ id: rootId, projectId, providerId: "codex", environmentId: "env_worktree", status: "idle" })]]);
     const send = vi.fn(async (_args: Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]) => ({ ok: true as const, delivery: "sent" as const, messageSequence: null }));
     const fake = createFakePluginHost({
       pluginId,
       sdk: {
+        providers: {
+          models: async () => ({
+            modelLoadError: null,
+            permissionCeiling: "accept-edits",
+            providers: [],
+            models: [{
+              id: "reviewer-model", model: "reviewer-model", displayName: "Reviewer model", description: "",
+              isDefault: true, reasoningDiscovery: "known", defaultReasoningEffort: "",
+              supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High reasoning" }],
+            }],
+            selectedOnlyModels: [],
+          }),
+        },
         plugins: {
           experimental_discoverRpc: async () => [{ method: "orchestrator.startup" }],
           callRpc: async () => ({ retry: true }),
@@ -815,7 +829,9 @@ describe("Reserve Provider integration", () => {
           list: async ({ parentThreadId }) => [...started.values()]
             .filter((thread) => thread.parentThreadId === parentThreadId),
           stop: async () => ({ ok: true, status: "idle" }),
-          events: { list: async () => [] },
+          events: { list: async ({ threadId, types }) => completedStartup && threadId === rootId && types?.includes("turn/completed")
+            ? [{ type: "turn/completed", data: { status: "completed" } }] as Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>
+            : [] },
           output: async () => ({ output: "Review complete." }),
           send,
         },
@@ -830,8 +846,22 @@ describe("Reserve Provider integration", () => {
     const coordinator = { ...team.orchestrator, id: randomUUID(), teamIds: [team.id] };
     await callRpc("agent_orchestrators_save", { projectId, orchestrator: coordinator });
     await callRpc("agent_thread_set", { ...context, orchestratorId: coordinator.id });
-    const lead = JSON.parse(String(await callAgentTool(delegateTeam, { teamId: team.id, task: "Review the change" }, context)));
-    const worker = JSON.parse(String(await callAgentTool(delegate, { roleId: team.workers[0].id, task: "Inspect the diff" }, {
+    if (flat) {
+      await callRpc("agent_workers_save", { projectId, worker: team.workers[0] });
+      await callRpc("agent_flat_orchestrators_save", {
+        projectId, orchestrator: { ...coordinator, workerIds: [team.workers[0].id] },
+      });
+      await callRpc("agent_thread_set", { ...context, orchestratorId: coordinator.id });
+      await expect(callRpc("reserve.route", { threadId: rootId }, caller)).resolves.toEqual({ reserves: [fallback] });
+      completedStartup = true;
+      await expect(callRpc("reserve.route", { threadId: rootId }, caller)).resolves.toBeNull();
+      completedStartup = false;
+
+    }
+    const lead = flat ? { threadId: rootId }
+      : JSON.parse(String(await callAgentTool(delegateTeam, { teamId: team.id, task: "Review the change" }, context)));
+
+    const worker = JSON.parse(String(await callAgentTool(delegate, { roleId: team.workers[0].id, task: "Inspect the diff", ...(flat ? { reasoningLevel: "high" } : {}) }, {
       projectId, threadId: lead.threadId,
     })));
     function fail(threadId: string) {
@@ -876,6 +906,44 @@ describe("Reserve Provider integration", () => {
       const status = JSON.parse(String(await callAgentTool(assignmentResult, { assignmentId: threadId }, leadContext)));
       expect(status).toMatchObject({ threadId, result: "Review complete." });
       expect(app.send.mock.calls.filter(([args]) => args.threadId === app.lead.threadId)).toHaveLength(1);
+    } finally {
+      await app.harness.lifecycle.dispose();
+    }
+  });
+
+  it("delegates directly from a shared worker profile and blocks orchestrator failover after delegation", async () => {
+    const app = await setupReserves({ flat: true });
+    const { callRpc, callAgentTool, emitThreadEvent } = app.harness.behavior;
+    try {
+      expect(app.lead.threadId).toBe(rootId);
+      expect(app.calls).toHaveLength(1);
+      expect(app.calls[0]).toMatchObject({
+        parentThreadId: rootId, providerId: "claude-code", model: "reviewer-model",
+        reasoningLevel: "high", parentNotifications: "off",
+      });
+      const { id } = app.team.workers[0];
+      const pool = JSON.parse(String(await callAgentTool("orchestrator_available_workers", {}, context)));
+      expect(pool.workers).toMatchObject([{ id, reasoningLevel: "", reasoningLevels: ["high"] }]);
+      await expect(callAgentTool(delegate, { roleId: id, task: "Another review", reasoningLevel: "unsupported" }, context))
+        .rejects.toThrow(/does not support this reasoning level/);
+
+      app.fail(rootId);
+      await expect(callRpc("reserve.route", { threadId: rootId }, caller)).resolves.toBeNull();
+      await expect(app.handoff(rootId)).rejects.toThrow(/no longer has the requested fallback/);
+      app.started.get(rootId)!.status = "idle";
+
+      const source = app.fail(app.worker.threadId);
+      await emitThreadEvent("experimental_thread.settled", { thread: source, outcome: "failed", error: "Quota exhausted" });
+      expect(app.send).not.toHaveBeenCalled();
+      const next = await app.handoff(app.worker.threadId);
+      const continued = app.started.get(next.id)!;
+      continued.status = "idle";
+      await emitThreadEvent("experimental_thread.settled", { thread: continued, outcome: "completed", lastAssistantText: "Review complete." });
+      expect(JSON.parse(String(await callAgentTool(assignmentResult, { assignmentId: app.worker.threadId }, context))))
+        .toMatchObject({ status: "idle", result: "Review complete." });
+      expect(app.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: rootId, senderThreadId: next.id }));
+      await callAgentTool(followUp, { assignmentId: app.worker.threadId, task: "Check tests too" }, context);
+      expect(app.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: next.id }));
     } finally {
       await app.harness.lifecycle.dispose();
     }

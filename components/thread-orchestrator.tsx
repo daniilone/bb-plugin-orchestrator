@@ -15,7 +15,7 @@ import { agentTeamRpc, requiredProfileModelMessage, type AgentTeam, type MainOrc
 import { draftProfileItem, draftProfileProvider, readDraftProfileItem } from "@/lib/agent-thread-launch";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { useProjectWorkspacePluginEnabled } from "@/lib/project-workspace-extension";
-import { hasAvailableTeam, OrchestratorComposition, profileLabel, TeamComposition, useAgentTeams, useMainOrchestrators } from "./thread-team";
+import { hasAvailableTeam, OrchestratorComposition, profileLabel, TeamComposition, useMainOrchestrators } from "./thread-team";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import { Icon } from "./ui/icon";
@@ -308,44 +308,28 @@ function ThreadPopup({ scope, more }: { scope: ThreadScope; more: MenuProps["mor
 
 function ProfileMenu({ projectId, selection, more, close }: MenuProps) {
   const menuId = useId();
-  const teamCatalog = useAgentTeams(projectId);
   const coordinatorCatalog = useMainOrchestrators(projectId);
-  const [tabPreference, setTab] = useState<Profile["kind"]>();
-  const tab = tabPreference ?? selection.data?.profile?.kind ?? "team";
+  const tab: Profile["kind"] = "orchestrator";
   const [showGlobal, setShowGlobal] = useState(true);
-  const teams = teamCatalog.teams ?? [];
+  const teams: AgentTeam[] = [];
   const coordinators = coordinatorCatalog.orchestrators ?? [];
-  const profiles: Profile[] = tab === "orchestrator"
-    ? coordinators.map((value) => ({ kind: "orchestrator", value }))
-    : teams.map((value) => ({ kind: "team", value }));
+  const profiles: Profile[] = coordinators.map((value) => ({ kind: "orchestrator", value }));
   const visible = profiles.filter(({ value }) => showGlobal || value.scope !== "global");
   const busy = selection.saving || selection.data === undefined;
-  const catalogError = teamCatalog.error || coordinatorCatalog.error;
-  const loading = !teamCatalog.teams || !coordinatorCatalog.orchestrators;
+  const catalogError = coordinatorCatalog.error;
+  const loading = !coordinatorCatalog.orchestrators;
   const selectionError = selection.writeError || (selection.error ? errorMessage(selection.error) : undefined);
 
   return (
     <div className="w-max max-w-full overflow-hidden rounded-md bg-popover text-popover-foreground">
       <div className="flex items-start gap-1 border-b border-border px-2.5 py-2">
-        <div role="tablist" aria-label="Profile type" className="flex flex-1 flex-wrap gap-1">
-          {tabs.map(({ kind, label }) => (
-            <Button key={kind} id={menuId + kind} type="button" role="tab" size="sm" variant={tab === kind ? "secondary" : "ghost"}
-              aria-selected={tab === kind} aria-controls={menuId + "-profiles"} tabIndex={tab === kind ? 0 : -1}
-              onClick={() => setTab(kind)} onKeyDown={(event) => {
-                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-                event.preventDefault();
-                const next = kind === "team" ? "orchestrator" : "team";
-                setTab(next);
-                event.currentTarget.ownerDocument.getElementById(menuId + next)?.focus();
-              }}>{label}</Button>
-          ))}
-        </div>
+        <span id={menuId + tab} className="flex-1 px-2 text-sm font-medium">Orchestrators</span>
         <ProfileSettingsButton close={close} />
       </div>
       <div role="tabpanel" id={menuId + "-profiles"} aria-labelledby={menuId + tab}
         className="max-h-[min(16rem,40dvh)] space-y-1 overflow-y-auto overscroll-contain p-1.5 [contain:inline-size]" aria-busy={selection.saving}>
         {catalogError ? <div className="p-2 text-xs text-destructive" role="alert">
-          {catalogError}<Button type="button" variant="ghost" size="sm" onClick={() => { teamCatalog.reload(); coordinatorCatalog.reload(); }}>Retry</Button>
+          {catalogError}<Button type="button" variant="ghost" size="sm" onClick={() => { void coordinatorCatalog.reload(); }}>Retry</Button>
         </div> : loading ? <p className="px-2 py-1 text-xs text-muted-foreground" role="status">Loading profiles…</p> : null}
         {visible.map((profile) => {
           const name = profileLabel(profile.value);
@@ -371,7 +355,7 @@ function ProfileMenu({ projectId, selection, more, close }: MenuProps) {
           );
         })}
         {!catalogError && !loading && visible.length === 0 ? (
-          <p className="px-2 py-1 text-xs text-muted-foreground">No {tab === "team" ? "teams" : "orchestrators"} to show.</p>
+          <p className="px-2 py-1 text-xs text-muted-foreground">No orchestrators to show.</p>
         ) : null}
       </div>
       <footer className="border-t border-border px-3 py-1.5">
@@ -474,7 +458,7 @@ function DetailsContent({ projectId, selection, details, close }: ProfileDialogP
       </header>
       <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,2fr)_minmax(0,3fr)] grid-rows-[minmax(0,1fr)] gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] sm:gap-4 sm:p-4">
         <nav aria-label="Profiles" className="min-w-0 space-y-3 overflow-y-auto rounded-lg border border-border p-1.5">
-          {tabs.map(({ kind, label }) => {
+          {tabs.filter(({ kind }) => kind === "orchestrator").map(({ kind, label }) => {
             const options: Profile[] = kind === "orchestrator"
               ? coordinators.map((value) => ({ kind, value }))
               : teams.map((value) => ({ kind, value }));
@@ -496,7 +480,7 @@ function DetailsContent({ projectId, selection, details, close }: ProfileDialogP
         </nav>
         <section className="min-w-0 space-y-3 overflow-y-auto rounded-lg border border-border bg-card p-2 sm:p-3" aria-label="Profile details">
           <h3 className="break-words text-sm font-semibold">{profileLabel(profile.value)}</h3>
-          {profile.kind === "orchestrator" ? <OrchestratorComposition orchestrator={profile.value} teams={teams} />
+          {profile.kind === "orchestrator" ? <OrchestratorComposition orchestrator={profile.value} projectId={projectId} />
             : <TeamComposition team={profile.value} />}
         </section>
       </div>

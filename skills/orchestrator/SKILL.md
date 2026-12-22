@@ -1,17 +1,19 @@
 ---
 name: orchestrator
-description: Configure agent teams and coordinators and use them in BB threads.
+description: Configure orchestrators and reusable workers and assign work in BB threads.
 ---
 
-Open **Orchestrator** in BB to manage global and project profiles.
-In new and existing threads, click **Orchestrator** beside the microphone to open
-the **Teams** and **Orchestrators** tabs. To start a new thread with a profile,
-select a profile and send your first message with the send button or Enter. The selected profile appears in the draft and is applied before the first turn. Use the info icon to review a profile. Click the active profile again or
-turn off **Active** to clear the selection. Wait for the thread's current work and
-assignments to finish before changing or clearing the profile. Open **Team chat**
-in the selected team's details to read the discussion.
+Open **Orchestrator** in BB settings. Create workers with the instructions,
+provider, model and default reasoning level they should use. Select existing
+workers in each orchestrator's **Worker pool**. A global orchestrator can
+use global workers. An orchestrator in a space can also use its local workers.
 
-The selected profile determines the instructions and agent tools for that thread.
-A coordinator delegates to configured teams, and a team lead delegates to its
-workers. A global coordinator uses global teams. A project coordinator can also
-use teams saved for its own project.
+Use **New agent thread** or select an Orchestrator profile in the Project
+Workspace composer. The orchestrator assigns work directly to worker threads.
+It can override a worker's reasoning level for one assignment within the
+configured model's supported levels. Use the same assignment ID for
+follow-ups and results.
+
+With **Reserve Provider** enabled, add reserve routes in execution order.
+Workers can switch to a reserve on provider failure. Orchestrators can switch
+only during startup, before any successful turn or worker assignment.

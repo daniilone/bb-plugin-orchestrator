@@ -8,10 +8,14 @@ import {
 } from "./agent-team-contract";
 import { agentComposerSubmission, agentThreadLaunchRpc, draftProfileProvider, readDraftProfileItem, spawnAgentThread } from "./agent-thread-launch";
 import { orchestratorUsageRpc } from "./orchestrator-usage-contract";
+import { resolveWorkerExecution, workerReasoningLevels } from "./worker-execution";
+import { createWorkerCatalog } from "./worker-catalog";
+import { agentTeamRpc as flatRpc } from "./orchestrator-contract";
 import { createTeamRounds } from "./team-rounds";
 import { createTeamChat, type TeamChatRoom } from "./team-chat";
 import { createAssignmentThreads, reserveAvailable, reservePluginId, reserveRpc, reserveStartupMethod, reserveStartupReportMethod, startupDecisionSchema, type StartupSwitch } from "./reserve-integration";
 
+const listWorkersTool = "orchestrator_available_workers";
 const delegateTool = "orchestrator_delegate";
 const resultTool = "orchestrator_assignment_result";
 const listTeamsTool = "orchestrator_available_teams";
@@ -101,6 +105,7 @@ const assignmentSchema = z.object({
   coordinator: identitySchema.optional(),
   reserves: z.array(executionSchema).optional(),
   managedNotifications: z.literal(true).optional(),
+  workerInstructions: z.string().optional(),
 });
 const assignmentMetadataSchema = z.object({
   usageAssignment: assignmentSchema,
@@ -159,6 +164,18 @@ function orchestratorInstructions(team: AgentTeam, delegated: boolean) {
   ].join("\n");
 }
 
+function flatInstructions(role: AgentRole) {
+  return [
+    role.instructions,
+    "Coordinate workers directly. Use " + listWorkersTool + " to discover your pool and supported reasoning levels.",
+    "Use " + delegateTool + " to assign work with its goal, context, constraints and acceptance criteria.",
+    "Set reasoningLevel when a worker's task needs a different level. Coordinate shared edits and dependencies.",
+    "If the pool is empty, handle the request directly.",
+    "Use " + resultTool + " to verify outcomes and " + followUpTool + " for corrections in the same assignment.",
+    assignmentLanguageInstructions,
+  ].join("\n");
+}
+
 function mainOrchestratorInstructions(orchestrator: AgentRole) {
   return [
     `You are the Orchestrator team coordinator ${JSON.stringify(orchestrator.name)}. The user selected this profile and requests use of its configured teams.`,
@@ -177,11 +194,13 @@ function mainOrchestratorInstructions(orchestrator: AgentRole) {
 
 export async function registerAgentTeams(bb: BbPluginApi) {
   const { kv } = bb.storage;
+  const workerCatalog = await createWorkerCatalog(kv);
   const { projects, threads } = bb.sdk;
   const conversation = createTeamChat(bb);
   const teamRounds = createTeamRounds(bb);
   const assignmentThreads = createAssignmentThreads(bb);
   const switching = new Set<string>();
+  const assignedKey = (threadId: string) => "orchestrator-assigned:" + threadId;
   const reserveFailureKey = (threadId: string) => `agent-reserve-failure:${threadId}`;
   const dispatching = new Map<string, number>();
   const completing = new Set<string>();
@@ -344,7 +363,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     return fields;
   }
 
-  function routeFor(thread: WorkspaceThread, metadata: Metadata): Execution[] | null {
+  async function routeFor(thread: WorkspaceThread, metadata: Metadata): Promise<Execution[] | null> {
     if (thread.originKind === "fork" || thread.deletedAt !== null || thread.archivedAt !== null ||
         assignmentThreads.active(thread.id) !== thread.id) return null;
     const owned = thread.originPluginId === bb.pluginId;
@@ -356,12 +375,24 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     const lead = owned || teamBinding?.threadId === thread.id ? team?.orchestrator : undefined;
     if (assignment?.role !== "Worker" && !coordinator && !lead) return null;
     const reserves = assignment?.role === "Worker" ? assignment.reserves : coordinator?.reserves ?? lead?.reserves;
+    if (thread.parentThreadId === null && reserves?.length) {
+      const rootId = assignmentThreads.root(thread.id);
+      if (dispatching.has(rootId) || await kv.get(assignedKey(rootId))) return null;
+      const children = await Promise.all([false, true].map((archived) => threads.list({
+        projectId: thread.projectId, parentThreadId: rootId, originPluginId: bb.pluginId,
+        archived, includeHidden: true, limit: 100,
+      })));
+      if (children.some((batch) => batch.length === 100 || batch.some(({ originKind }) => originKind !== "fork"))) return null;
+      const events = await threads.events.list({ threadId: thread.id, types: ["turn/completed"], limit: 100, order: "desc" });
+      if (events.length === 100 || events.some((event) => event.type === "turn/completed" && event.data.status === "completed")) return null;
+      if (dispatching.has(rootId) || await kv.get(assignedKey(rootId))) return null;
+    }
     return reserves?.length ? reserves : assignmentThreads.remaining(thread.id) ?? null;
   }
 
   async function awaitingReserve(thread: WorkspaceThread, metadata?: Metadata) {
     if (thread.status !== "error" || !thread.failedTurn) return false;
-    const route = routeFor(thread, metadata ?? await threads.getPluginMetadata({ threadId: thread.id }));
+    const route = await routeFor(thread, metadata ?? await threads.getPluginMetadata({ threadId: thread.id }));
     if (!route || !await reserveAvailable(bb)) return false;
     return await kv.get(reserveFailureKey(thread.id)) !== thread.failedTurn.turnRequestId;
   }
@@ -407,7 +438,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       verifyReserveCaller(caller);
       const thread = await threads.get({ threadId });
       const metadata = await threads.getPluginMetadata({ threadId });
-      const reserves = routeFor(thread, metadata);
+      const reserves = await routeFor(thread, metadata);
       return reserves === null ? null : { reserves };
     },
     async "reserve.handoff"({ threadId, requestId, next, remaining, permissionMode, input }, { experimental_caller: caller, experimental_signal: signal }) {
@@ -419,7 +450,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       try {
         const thread = await threads.get({ threadId, signal });
         const metadata = await threads.getPluginMetadata({ threadId, signal });
-        const route = routeFor(thread, metadata);
+        const route = await routeFor(thread, metadata);
         if (!currentFailure(thread, requestId) || thread.failedTurn?.retryQueued ||
             !route?.some((entry) => routeKey(entry) === routeKey(next))) throw new Error("This assignment no longer has the requested fallback.");
         const { projectId, parentThreadId } = thread;
@@ -471,11 +502,12 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       verifyReserveCaller(caller);
       const thread = await threads.get({ threadId });
       const metadata = await threads.getPluginMetadata({ threadId });
-      if (!currentFailure(thread, requestId) || routeFor(thread, metadata) === null) return null;
+      if (!currentFailure(thread, requestId) || await routeFor(thread, metadata) === null) return null;
       const worker = workerMembership(thread, metadata);
       const team = readBinding(metadata.agentTeam, thread.projectId, threadId);
       const room = worker?.room ?? (team ? leadRoom(threadId, thread.projectId, team) : null);
-      const author = worker?.author ?? team?.orchestrator.name ?? thread.title ?? "Orchestrator";
+      const assignment = thread.parentThreadId ? readAssignment(metadata, thread.projectId, thread.parentThreadId) : null;
+      const author = worker?.author ?? assignment?.member?.name ?? team?.orchestrator.name ?? thread.title ?? "Orchestrator";
       const source = `reserve:${threadId}:${requestId}:${status}:${next ? routeKey(next) : ""}`;
       const failure = `${failedProvider} / ${failedModel} is unavailable. Reason: ${reason}`;
       const text = next ? `${failure}\n\nSwitching to ${next.providerId} / ${next.model}.`
@@ -588,7 +620,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     const { id, parentThreadId, projectId, originPluginId, originKind } = thread;
     if (!projectId || !parentThreadId || originPluginId !== bb.pluginId || originKind === "fork") return null;
     const assignment = readAssignment(metadata, projectId, parentThreadId);
-    if (assignment?.role !== "Worker" || !assignment.member) return null;
+    if (assignment?.role !== "Worker" || !assignment.member || assignment.workerInstructions !== undefined) return null;
     return {
       room: { projectId, leadId: assignmentThreads.root(parentThreadId), teamId: assignment.team.id, name: assignment.team.name },
       author: assignment.member.name,
@@ -614,6 +646,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
 
   async function dispatchWorker<T>(leadId: string, dispatch: () => Promise<T>) {
     assertActiveAssignment(leadId);
+    if (switching.has(leadId) || changingProfiles.has(leadId)) throw new Error("The orchestrator profile or provider is changing.");
     leadId = assignmentThreads.root(leadId);
     dispatching.set(leadId, (dispatching.get(leadId) ?? 0) + 1);
     try {
@@ -766,12 +799,21 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     };
   }
 
+  async function flatWorkers(projectId: string, role: z.infer<typeof coordinatorRoleSchema>) {
+    const scope = role.scope === "global" ? undefined : projectId;
+    const profile = (await workerCatalog.listOrchestrators(scope)).find(({ id }) => id === role.id);
+    if (!profile || profile.scope !== role.scope) throw new Error("This orchestrator profile was removed.");
+    const allowed = new Set(profile.workerIds);
+    return (await workerCatalog.listWorkers(scope)).filter(({ id }) => allowed.has(id));
+  }
+
   async function mainOrchestrator(threadId: string, projectId: string, signal: AbortSignal) {
     assertActiveAssignment(threadId);
     const { thread, orchestrator } = await boundOrchestrator(threadId, projectId, signal);
     if (orchestrator === null) {
       throw new Error("This thread has no Orchestrator team coordinator. Follow the currently selected Orchestrator profile. If it is No profile, handle the request directly.");
     }
+    if (orchestrator.flat) throw new Error("This orchestrator delegates directly to workers.");
     const profile = await loadOrchestrator(orchestrator.scope === "global" ? undefined : projectId, orchestrator.id);
     if (profile.scope !== orchestrator.scope) throw new Error("This team coordinator no longer exists. Choose another profile.");
     return { thread, profile };
@@ -803,19 +845,25 @@ export async function registerAgentTeams(bb: BbPluginApi) {
   }
 
   bb.agents.configure(({ origin, pluginMetadata, project, provider, thread }) => {
+    const allowLaunch = origin.pluginId === bb.pluginId && origin.kind !== "fork";
+    const orchestrator = readOrchestrator(pluginMetadata.agentOrchestrator, project.id, thread.id, allowLaunch);
+    if (orchestrator?.flat && origin.kind !== "fork" && thread.parentThreadId === null) {
+      return {
+        tools: [profileTool, listWorkersTool, delegateTool, resultTool, followUpTool], skills: [],
+        instructions: provider.id === "codex" ? switchableProfileInstructions : flatInstructions(orchestrator),
+      };
+    }
     const switchableProfile = origin.pluginId === bb.pluginId || pluginMetadata.agentProfileLaunch === thread.id;
     if (provider.id === "codex" && switchableProfile && origin.kind !== "fork" && thread.parentThreadId === null) {
       // Codex keeps the native tools and instructions from thread creation on resume.
       // Keep that setup stable and resolve the selected profile on every request.
       return {
-        tools: [profileTool, ...coordinatorTools, ...teamLeadTools],
+        tools: [profileTool, listWorkersTool, ...coordinatorTools, ...teamLeadTools],
         skills: [],
         instructions: switchableProfileInstructions,
       };
     }
-    const allowLaunch = origin.pluginId === bb.pluginId && origin.kind !== "fork";
-    const orchestrator = readOrchestrator(pluginMetadata.agentOrchestrator, project.id, thread.id, allowLaunch);
-    if (orchestrator !== null) {
+    if (orchestrator !== null && !orchestrator.flat) {
       return { tools: [...coordinatorTools, resultTool], skills: [], instructions: mainOrchestratorInstructions(orchestrator) };
     }
     const binding = teamBindingSchema.safeParse(pluginMetadata.agentTeam).data;
@@ -824,8 +872,15 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       const delegated = isDelegatedTeam(pluginMetadata, project.id, thread.parentThreadId, team);
       return { tools: delegated ? [...teamLeadTools, teamResultTool] : teamLeadTools, skills: [], instructions: orchestratorInstructions(team, delegated) };
     }
-    if (origin.pluginId === bb.pluginId && origin.kind !== "fork" && thread.parentThreadId &&
-      readAssignment(pluginMetadata, project.id, thread.parentThreadId)?.role === "Worker") {
+    const assignment = origin.pluginId === bb.pluginId && origin.kind !== "fork" && thread.parentThreadId
+      ? readAssignment(pluginMetadata, project.id, thread.parentThreadId) : null;
+    if (assignment?.workerInstructions !== undefined) {
+      return { tools: [], skills: [], instructions: [
+        assignment.workerInstructions,
+        "Report the outcome, changes, verification and blockers in your final response.",
+      ].join("\n") };
+    }
+    if (assignment?.role === "Worker") {
       return {
         tools: workerTools, skills: [],
         instructions: [
@@ -855,7 +910,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     presentation: { label: { pending: "Checking Orchestrator", completed: "Checked Orchestrator" } },
     async execute(_params, { threadId, projectId, signal }) {
       const { thread, orchestrator } = await boundOrchestrator(threadId, projectId, signal);
-      if (orchestrator !== null) return mainOrchestratorInstructions(orchestrator);
+      if (orchestrator !== null) return orchestrator.flat ? flatInstructions(orchestrator) : mainOrchestratorInstructions(orchestrator);
       const metadata = await threads.getPluginMetadata({ threadId, signal });
       const allowLaunch = thread.originPluginId === bb.pluginId && thread.originKind !== "fork";
       const team = await teamFromMetadata(metadata, threadId, projectId, allowLaunch);
@@ -864,27 +919,55 @@ export async function registerAgentTeams(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: listWorkersTool,
+    experimental_alwaysListed: true,
+    description: "List workers in this orchestrator's pool and the reasoning levels supported by their models.",
+    parameters: z.object({ offset: z.number().int().nonnegative().optional() }),
+    async execute({ offset = 0 }, { threadId, projectId, signal }) {
+      assertActiveAssignment(threadId);
+      const { thread, orchestrator } = await boundOrchestrator(threadId, projectId, signal);
+      if (!orchestrator?.flat) throw new Error("This thread has no active worker pool.");
+      const pool = await flatWorkers(projectId, orchestrator);
+      const end = offset + 10;
+      return JSON.stringify({
+        workers: await Promise.all(pool.slice(offset, end).map(async (worker) => ({
+          id: worker.id, name: worker.name, responsibilities: instructionsPreview(worker.instructions),
+          providerId: worker.execution.providerId, model: worker.execution.model,
+          reasoningLevel: worker.execution.reasoningLevel,
+          reasoningLevels: await workerReasoningLevels(bb.sdk.providers, thread, worker.execution, signal).catch(() => []),
+        }))),
+        nextOffset: end < pool.length ? end : null,
+      });
+    },
+  });
+
+  bb.agents.registerTool({
     name: delegateTool,
     experimental_alwaysListed: true,
     description: "Delegate a task to one of the configured Orchestrator roles. Returns the ID of the new assignment chat immediately.",
-    parameters: z.object({ roleId: z.uuid(), task: agentPromptSchema }),
+    parameters: z.object({ roleId: z.uuid(), task: agentPromptSchema, reasoningLevel: z.string().trim().min(1).max(128).optional() }).strict(),
     presentation: { label: { pending: "Assigning task", completed: "Assigned task" } },
-    async execute({ roleId, task }, { threadId, projectId, signal }) {
+    async execute({ roleId, task, reasoningLevel }, { threadId, projectId, signal }) {
       const [parent, metadata] = await Promise.all([
         threads.get({ threadId, signal }), threads.getPluginMetadata({ threadId, signal }),
       ]);
       const allowLaunch = parent.originPluginId === bb.pluginId && parent.originKind !== "fork";
-      const team = await teamFromMetadata(metadata, threadId, projectId, allowLaunch);
-      if (team === null) throw new Error("This thread has no Orchestrator team. Follow the currently selected Orchestrator profile. If it is No profile, handle the request directly.");
-      const worker = team.workers.find(({ id }) => id === roleId);
+      const profile = readOrchestrator(metadata.agentOrchestrator, projectId, threadId, allowLaunch);
+      const flat = profile?.flat ? profile : null;
+      const team = flat ? null : await teamFromMetadata(metadata, threadId, projectId, allowLaunch);
+      if (!team && !flat) throw new Error("This thread has no Orchestrator team. Follow the currently selected Orchestrator profile. If it is No profile, handle the request directly.");
+      const worker = (flat ? await flatWorkers(projectId, flat) : team!.workers).find(({ id }) => id === roleId);
       if (worker === undefined) throw new Error("Choose a role ID from the team configured for this chat.");
 
       const parentId = assignmentThreads.root(threadId);
       const coordinator = parent.originPluginId === bb.pluginId && parent.originKind !== "fork" && parent.parentThreadId !== null
         ? readAssignment(metadata, projectId, parent.parentThreadId)?.coordinator : undefined;
+      const owner = flat ?? team!.orchestrator;
+      const execution = await resolveWorkerExecution(bb.sdk.providers, parent, worker.execution, reasoningLevel, signal);
       signal.throwIfAborted();
       const usageAssignment = {
-        team: { id: team.id, name: team.name },
+        team: identitySchema.parse(flat ?? team),
+        ...(flat ? { coordinator: identitySchema.parse(flat), workerInstructions: worker.instructions } : {}),
         member: { id: worker.id, name: worker.name },
         role: "Worker" as const,
         model: worker.execution.model,
@@ -892,13 +975,16 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         ...(coordinator ? { coordinator } : {}),
       };
       return dispatchWorker(threadId, async () => {
+        if (flat && (await boundOrchestrator(threadId, projectId, signal)).orchestrator?.id !== flat.id) {
+          throw new Error("The orchestrator profile changed.");
+        }
         const roundId = teamRounds.latest(parentId)?.id;
         if (completing.has(parentId) || await kv.get(teamResultKey(roundId ?? parentId)) !== undefined || completing.has(parentId)) {
           throw new Error("This team assignment is completing or already complete.");
         }
         signal.throwIfAborted();
-        const managed = Boolean(worker.reserves?.length || team.orchestrator.reserves?.length || parentId !== threadId) && await reserveAvailable(bb);
-        const child = await spawnWithReserves(worker.execution, managed ? worker.reserves : undefined, (execution, reserves, startupContext) => threads.spawn({
+        const managed = Boolean(worker.reserves?.length || owner.reserves?.length || parentId !== threadId) && await reserveAvailable(bb);
+        const child = await spawnWithReserves(execution, managed ? worker.reserves : undefined, (execution, reserves, startupContext) => threads.spawn({
           ...agentExecution(execution),
           projectId,
           environment: assignmentEnvironment(parent),
@@ -915,19 +1001,20 @@ export async function registerAgentTeams(bb: BbPluginApi) {
             ...startupContext,
             { type: "text", mentions: [], text: task },
             { type: "text", mentions: [], visibility: "agent-only", text: [
-              `Your team role is ${JSON.stringify(worker.name)}.`,
+              `Your worker profile is ${JSON.stringify(worker.name)}.`,
               worker.instructions,
               "Use the language of the assignment in your response unless the assignment specifies a different language.",
               "Report the outcome, any changes, and any blockers in your final response so the orchestrator can use it.",
             ].join("\n") },
           ],
         }), (thread, updates) => {
-          for (const text of updates) conversation.add(leadRoom(threadId, projectId, team), {
+          if (team) for (const text of updates) conversation.add(leadRoom(threadId, projectId, team), {
             author: worker.name, kind: "message", text, threadId: thread.id,
           });
         });
-        conversation.add(leadRoom(threadId, projectId, team), {
-          author: team.orchestrator.name, kind: "task", text: task, threadId: child.id, recipient: worker.name,
+        await kv.set(assignedKey(parentId), true);
+        if (team) conversation.add(leadRoom(threadId, projectId, team), {
+          author: owner.name, kind: "task", text: task, threadId: child.id, recipient: worker.name,
         });
         return JSON.stringify({ threadId: child.id, role: worker.name, status: child.status });
       });
@@ -983,6 +1070,28 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     parameters: z.object({ assignmentId: threadIdSchema, task: agentPromptSchema }),
     presentation: { label: { pending: "Sending worker follow-up", completed: "Sent worker follow-up" } },
     async execute({ assignmentId, task }, { threadId, projectId, signal }) {
+      const { orchestrator } = await boundOrchestrator(threadId, projectId, signal);
+      if (orchestrator?.flat) {
+        return dispatchWorker(threadId, async () => {
+          const activeId = assignmentThreads.active(assignmentId);
+          const worker = await projectThread(activeId, projectId, signal);
+          const metadata = await threads.getPluginMetadata({ threadId: activeId, signal });
+          const parentId = assignmentThreads.root(threadId);
+          if (worker.parentThreadId !== parentId || worker.originPluginId !== bb.pluginId || worker.originKind === "fork" ||
+            readAssignment(metadata, projectId, parentId)?.workerInstructions === undefined) {
+            throw new Error("This worker assignment does not belong to this chat.");
+          }
+          if (await awaitingReserve(worker, metadata) || switching.has(activeId) || assignmentThreads.active(assignmentId) !== activeId) {
+            throw new Error("Wait for the worker's reserve attempt before sending a follow-up.");
+          }
+          signal.throwIfAborted();
+          const result = await threads.send({
+            threadId: activeId, senderThreadId: threadId, mode: "auto",
+            input: [{ type: "text", mentions: [], text: task }],
+          });
+          return JSON.stringify({ threadId: assignmentThreads.root(activeId), activeThreadId: activeId, delivery: result.delivery });
+        });
+      }
       const lead = await teamChatMember(threadId, projectId, signal);
       if (!lead?.isLead) throw new Error("Only the team lead can follow up with a worker.");
       const activeId = assignmentThreads.active(assignmentId);
@@ -1083,6 +1192,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
           author: team.orchestrator.name, kind: "message", text, threadId: thread.id,
         });
       });
+      await kv.set(assignedKey(parentId), true);
       conversation.add(leadRoom(child.id, projectId, team), {
         author: profile.name, kind: "task", text: task, threadId, recipient: team.orchestrator.name,
       });
@@ -1213,8 +1323,9 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     presentation: { label: { pending: "Reading assignment", completed: "Read assignment" } },
     async execute({ assignmentId }, { threadId, projectId, signal }) {
       const team = await chatTeam(threadId, projectId, signal);
-      const main = team === null && (await boundOrchestrator(threadId, projectId, signal)).orchestrator !== null;
-      if (team === null && !main) throw new Error("This thread has no Orchestrator team or team coordinator.");
+      const orchestrator = team === null ? (await boundOrchestrator(threadId, projectId, signal)).orchestrator : null;
+      const main = Boolean(orchestrator && !orchestrator.flat);
+      if (!team && !orchestrator) throw new Error("This thread has no Orchestrator team or team coordinator.");
       const round = main ? teamRounds.get(assignmentId) : undefined;
       const activeId = assignmentThreads.active(round?.threadId ?? assignmentId);
       const child = await threads.get({ threadId: activeId, signal });
@@ -1297,6 +1408,11 @@ export async function registerAgentTeams(bb: BbPluginApi) {
   }
 
   async function prepareOrchestrator(projectId: string, orchestratorId: string, threadId?: string) {
+    const flat = (await workerCatalog.listOrchestrators(projectId)).find(({ id }) => id === orchestratorId);
+    if (flat) {
+      const binding = { projectId, orchestrator: coordinatorRoleSchema.parse({ ...flat, flat: true }), ...(threadId ? { threadId } : {}) };
+      return { ...binding, signature: signOrchestrator(binding) };
+    }
     const orchestrator = await requireAvailableTeams(projectId, await loadOrchestrator(projectId, orchestratorId));
     const binding = { projectId, orchestrator, ...(threadId === undefined ? {} : { threadId }) };
     return { ...binding, signature: signOrchestrator(binding) };
@@ -1394,6 +1510,40 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       }
       const agentOrchestrator = await prepareOrchestrator(projectId, profile.id);
       return spawnProfile(request, { agentOrchestrator }, agentOrchestrator.orchestrator);
+    },
+  });
+
+  bb.rpc.register({
+    agent_workers_list: flatRpc.agent_workers_list,
+    agent_workers_save: flatRpc.agent_workers_save,
+    agent_workers_delete: flatRpc.agent_workers_delete,
+    agent_flat_orchestrators_list: flatRpc.agent_flat_orchestrators_list,
+    agent_flat_orchestrators_save: flatRpc.agent_flat_orchestrators_save,
+    agent_flat_orchestrators_delete: flatRpc.agent_flat_orchestrators_delete,
+  }, {
+    async agent_workers_list({ projectId }, { experimental_signal: signal }) {
+      await catalogProject(projectId, signal);
+      return workerCatalog.listWorkers(projectId);
+    },
+    async agent_workers_save({ projectId, scope, worker }, { experimental_signal: signal }) {
+      return workerCatalog.saveWorker(await mutationProject(projectId, scope, signal), worker);
+    },
+    async agent_workers_delete({ projectId, scope, workerId }, { experimental_signal: signal }) {
+      await workerCatalog.deleteWorker(await mutationProject(projectId, scope, signal), workerId);
+      return null;
+    },
+    async agent_flat_orchestrators_list({ projectId }, { experimental_signal: signal }) {
+      await catalogProject(projectId, signal);
+      return workerCatalog.listOrchestrators(projectId);
+    },
+    async agent_flat_orchestrators_save({ projectId, scope, orchestrator }, { experimental_signal: signal }) {
+      const saved = await workerCatalog.saveOrchestrator(await mutationProject(projectId, scope, signal), orchestrator);
+      bb.rpc.experimental_invalidate([threadBadgeColorsTag]);
+      return saved;
+    },
+    async agent_flat_orchestrators_delete({ projectId, scope, orchestratorId }, { experimental_signal: signal }) {
+      await workerCatalog.deleteOrchestrator(await mutationProject(projectId, scope, signal), orchestratorId);
+      return null;
     },
   });
 
@@ -1549,6 +1699,9 @@ export async function registerAgentTeams(bb: BbPluginApi) {
         const current = await boundOrchestrator(threadId, projectId, signal);
         if ("orchestratorId" in selection) {
           const binding = await prepareOrchestrator(projectId, selection.orchestratorId, threadId);
+          if (binding.orchestrator.flat && (current.thread.parentThreadId !== null || current.thread.originKind === "fork")) {
+            throw new Error("Select an orchestrator profile on a root thread.");
+          }
           await prepareThreadProfileChange(current.thread, current.orchestrator !== null, signal, binding.orchestrator.execution);
           await threads.updatePluginMetadata({
             threadId, set: { agentOrchestrator: binding }, remove: ["agentTeam", "agentTeamLaunch", pausedProfileKey],
@@ -1576,8 +1729,10 @@ export async function registerAgentTeams(bb: BbPluginApi) {
     const metadata = await threads.getPluginMetadata({ threadId: thread.id });
     const worker = workerMembership(thread, metadata);
     const rootId = assignmentThreads.root(thread.id);
-    const roundId = worker ? rootId : teamRounds.latest(rootId)?.id ?? rootId;
-    if (outcome === "failed" && thread.failedTurn && routeFor(thread, metadata) !== null && await reserveAvailable(bb)) return;
+    const assignment = readAssignment(metadata, thread.projectId, thread.parentThreadId);
+    const flatWorker = assignment?.workerInstructions !== undefined ? assignment.member : null;
+    const roundId = worker || flatWorker ? rootId : teamRounds.latest(rootId)?.id ?? rootId;
+    if (outcome === "failed" && thread.failedTurn && await routeFor(thread, metadata) !== null && await reserveAvailable(bb)) return;
     if (!worker && thread.parentNotifications !== "off") return;
     const lead = await threads.get({ threadId: assignmentThreads.active(thread.parentThreadId) });
     if (lead.deletedAt !== null || lead.projectId !== thread.projectId) return;
@@ -1586,7 +1741,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
       const detail = outcome === "archived" ? "The assignment thread was archived." : "A queued assignment request was cancelled.";
       const source = outcome === "archived" ? `archived:${thread.id}:${thread.archivedAt}` : `cancelled:${thread.id}:${event.entry.id}`;
       if (worker) conversation.add(worker.room, { author: worker.author, kind: "error", threadId: thread.id, text: detail, source });
-      await notifyParent(thread, metadata, worker?.author ?? thread.title ?? "Team lead", "error", detail, source, roundId);
+      await notifyParent(thread, metadata, worker?.author ?? flatWorker?.name ?? thread.title ?? "Team lead", "error", detail, source, roundId);
       return;
     }
 
@@ -1599,6 +1754,8 @@ export async function registerAgentTeams(bb: BbPluginApi) {
 
     if (worker) {
       await notifyParent(thread, metadata, worker.author, kind, text, source);
+    } else if (flatWorker) {
+      await notifyParent(thread, metadata, flatWorker.name, kind, text, source);
     } else if (kind === "result") {
       // New rounds notify at commit time, so delayed settled events cannot deliver a later round's report.
       const report = await kv.get<string>(teamResultKey(rootId));
@@ -1617,7 +1774,7 @@ export async function registerAgentTeams(bb: BbPluginApi) {
 
   bb.experimental_hooks.on("thread.delete_finalize", async ({ threadId }) => {
     conversation.delete(threadId);
-    await Promise.all([kv.delete(chatKey(threadId)), kv.delete(teamResultKey(threadId)), ...teamRounds.forThread(threadId).map(async ({ id }) => {
+    await Promise.all([kv.delete(assignedKey(threadId)), kv.delete(chatKey(threadId)), kv.delete(teamResultKey(threadId)), ...teamRounds.forThread(threadId).map(async ({ id }) => {
       await kv.delete(teamResultKey(id));
       teamRounds.delete(id);
     })]);

@@ -11,7 +11,7 @@ type RoleDraft = Omit<AgentRole, "execution"> & { execution?: AgentRole["executi
 type TeamDraft = Omit<AgentTeam, "orchestrator" | "workers"> & { orchestrator: RoleDraft; workers: RoleDraft[] };
 type OrchestratorDraft = RoleDraft & Pick<MainOrchestrator, "teamIds" | "scope">;
 
-const ReserveAvailable = createContext(false);
+export const ReserveAvailable = createContext(false);
 
 const fieldClass = "w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const newRole = (name = "", instructions = ""): RoleDraft => ({ id: crypto.randomUUID(), name, instructions });
@@ -62,7 +62,7 @@ function defaultTeams(teams: AgentTeam[], scope: AgentScope) {
   return preferred ? [preferred.id] : [];
 }
 
-function TargetScope({ projectId, scope, editable, disabled, onChange }: {
+export function TargetScope({ projectId, scope, editable, disabled, onChange }: {
   projectId?: string;
   scope: AgentScope;
   editable: boolean;
@@ -147,7 +147,7 @@ function AgentTeams({ projectId, scope, teams, onChange, onScope }: {
   );
 }
 
-function ProfileRow({ name, detail, onEdit, onCopy }: { name: string; detail: string; onEdit: () => void; onCopy: () => void }) {
+export function ProfileRow({ name, detail, onEdit, onCopy }: { name: string; detail: string; onEdit: () => void; onCopy: () => void }) {
   return <div className="flex min-w-0 items-center gap-2 rounded-md border border-border p-2">
     <button type="button" onClick={onEdit} className="min-w-0 flex-1 rounded px-2 py-1 text-left hover:bg-accent">
       <span className="block break-words text-sm font-medium">{name}</span>
@@ -157,7 +157,7 @@ function ProfileRow({ name, detail, onEdit, onCopy }: { name: string; detail: st
   </div>;
 }
 
-function useProfileExecution(projectId?: string) {
+export function useProfileExecution(projectId?: string) {
   const sdk = useSdk();
   const [result, setResult] = useState<{ projectId?: string; seed?: ExperimentalProviderModelPickerValue; error?: string }>();
   useEffect(() => {
@@ -448,7 +448,7 @@ function BadgeColorPicker({ value, defaultColor, disabled, onChange }: {
   );
 }
 
-function RoleEditor({ role, legend, nameLabel = "Role name", projectId, seed, defaultBadgeColor, disabled, onChange, onRemove }: {
+export function RoleEditor({ role, legend, nameLabel = "Role name", projectId, seed, defaultBadgeColor, disabled, onChange, onRemove }: {
   role: RoleDraft;
   legend: string;
   nameLabel?: string;

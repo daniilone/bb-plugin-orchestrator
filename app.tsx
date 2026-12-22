@@ -7,12 +7,11 @@ import {
   type NewThreadRequest,
 } from "@get-bb/plugin-sdk/app";
 import { OrchestratorPluginProvider, useOrchestratorRpc } from "./components/orchestrator-rpc";
-import { ProjectAgents } from "./components/project-agents";
+import { WorkerProfiles } from "./components/worker-profiles";
 import { Button } from "./components/ui/button";
 import { OrchestratorDetailsDialog, ThreadOrchestratorButton, orchestratorIcon } from "./components/thread-orchestrator";
-import { ThreadTeamChatBar, ThreadTeamChatTab, teamChatTabId, useTeamChatVisible } from "./components/thread-team-chat";
-import { NewThreadProfilePicker, selectedOrchestratorId, useAgentTeams, useMainOrchestrators } from "./components/thread-team";
-import { agentThreadLaunchRpc } from "./lib/agent-thread-launch";
+import { NewThreadProfilePicker, selectedOrchestratorId, useMainOrchestrators } from "./components/thread-team";
+import { agentThreadLaunchRpc } from "./lib/orchestrator-thread-launch";
 import { registerProjectWorkspaceExtension, type WorkspaceTabContext } from "./lib/project-workspace-extension";
 const panelPath = "orchestrator";
 
@@ -26,7 +25,7 @@ function OrchestratorSettings() {
           New agent thread
         </Button>
       </div>
-      <ProjectAgents />
+      <WorkerProfiles />
     </div>
   );
 }
@@ -50,32 +49,30 @@ function AgentComposer({ projectId }: { projectId?: string }) {
   const sdk = useSdk();
   const rpc = useOrchestratorRpc(agentThreadLaunchRpc);
   const navigate = useBbNavigate();
-  const { teams, error: teamsError, reload: reloadTeams } = useAgentTeams(projectId);
   const { orchestrators, error: orchestratorsError, reload: reloadOrchestrators } = useMainOrchestrators(projectId);
   const [selection, setSelection] = useState("");
   const coordinatorId = selectedOrchestratorId(selection);
-  const team = teams?.find(({ id }) => id === selection);
   const coordinator = orchestrators?.find(({ id }) => id === coordinatorId);
-  const execution = coordinator?.execution ?? team?.orchestrator.execution;
+  const execution = coordinator?.execution;
 
   async function submit(request: NewThreadRequest) {
-    const profile = coordinator ?? team;
+    const profile = coordinator;
     if (selection && (!profile || (profile.scope !== "global" && projectId !== request.projectId))) {
       throw new Error("Select a profile available in the thread’s project.");
     }
     const thread = profile ? await rpc.call("agent_thread_spawn", {
       request,
-      profile: { kind: coordinator ? "orchestrator" : "team", id: profile.id },
+      profile: { kind: "orchestrator", id: profile.id },
     }) : await sdk.threads.spawn(request);
     navigate.toThread(thread.id);
   }
 
   return (
     <div className="mx-auto flex h-full min-h-0 w-full max-w-[760px] flex-col overflow-auto p-4">
-      <NewThreadProfilePicker value={selection} onChange={setSelection} teams={teams ?? []} orchestrators={orchestrators ?? []} />
-      {teamsError || orchestratorsError ? <div className="p-2 text-sm text-destructive" role="alert">
-        {teamsError || orchestratorsError}
-        <Button size="sm" variant="ghost" onClick={() => { reloadTeams(); reloadOrchestrators(); }}>Retry</Button>
+      <NewThreadProfilePicker projectId={projectId} value={selection} onChange={setSelection} teams={[]} orchestrators={orchestrators ?? []} />
+      {orchestratorsError ? <div className="p-2 text-sm text-destructive" role="alert">
+        {orchestratorsError}
+        <Button size="sm" variant="ghost" onClick={() => { void reloadOrchestrators(); }}>Retry</Button>
       </div> : null}
       <NewThreadComposer defaultProjectId={projectId} defaultProviderId={execution?.providerId}
         defaultModel={execution?.model} defaultReasoningLevel={execution?.reasoningLevel || undefined}
@@ -103,7 +100,7 @@ function WorkspaceSpaceOrchestratorTab({
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
           <h2 className="text-sm font-semibold">Orchestrator — {scopeName}</h2>
         </header>
-        <ProjectAgents key={backingProjectId} projectId={backingProjectId} />
+        <WorkerProfiles key={backingProjectId} projectId={backingProjectId} />
       </div>
     </OrchestratorPluginProvider>
   );
@@ -118,21 +115,6 @@ export default definePluginApp((app) => {
     path: panelPath,
     component: OrchestratorPage,
     experimental_hideFromNavigation: true,
-  });
-  app.slots.experimental_tab({
-    context: { kind: "thread" },
-    availability: "fixed",
-    id: teamChatTabId,
-    title: "Team chat",
-    icon: "MessageSquare",
-    layout: "flush",
-    useVisible: useTeamChatVisible,
-    component: ThreadTeamChatTab,
-  });
-  app.slots.experimental_threadHeaderRow({
-    id: "team-chat-toggle",
-    order: 10,
-    component: ThreadTeamChatBar,
   });
   app.composer.customize({
     id: "existing-thread", scopes: ["thread"],
@@ -152,13 +134,13 @@ export default definePluginApp((app) => {
       return registerProjectWorkspaceExtension({
         pluginId,
         name: "Orchestrator",
-        description: "Configure space agent teams and orchestrators, and select orchestrator profiles in Project Workspace chats.",
+        description: "Configure space workers and orchestrators, and select orchestrator profiles in Project Workspace chats.",
         tabs: [
           {
             id: "orchestrator",
             title: "Orchestrator",
             icon: orchestratorIcon,
-            description: "Configure agent teams and orchestrators for this space.",
+            description: "Configure workers and orchestrators for this space.",
             scopes: ["space"],
             component: BoundWorkspaceSpaceOrchestratorTab,
           },

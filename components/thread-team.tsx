@@ -2,12 +2,14 @@ import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { agentTeamRpc, type AgentRole, type AgentTeam, type MainOrchestrator } from "@/lib/agent-team-contract";
 import { useOrchestratorRpc } from "./orchestrator-rpc";
+import { useFlatProfiles, useWorkerProfiles } from "./worker-queries";
+import type { MainOrchestrator as FlatProfile } from "@/lib/orchestrator-contract";
 import { errorMessage } from "./utils";
 
 const orchestratorPrefix = "orchestrator:";
 
-export function hasAvailableTeam(profile: MainOrchestrator, teams: readonly AgentTeam[]) {
-  return teams.some(({ id, scope }) => profile.teamIds.includes(id) && (profile.scope !== "global" || scope === "global"));
+export function hasAvailableTeam(profile: MainOrchestrator & Partial<Pick<FlatProfile, "workerIds">>, teams: readonly AgentTeam[]) {
+  return profile.workerIds !== undefined || teams.some(({ id, scope }) => profile.teamIds.includes(id) && (profile.scope !== "global" || scope === "global"));
 }
 
 export function profileLabel({ name, scope }: { name: string; scope?: "global" }) {
@@ -46,22 +48,13 @@ export function useAgentTeams(projectId?: string) {
 }
 
 export function useMainOrchestrators(projectId?: string) {
-  const rpc = useOrchestratorRpc(agentTeamRpc);
-  const [orchestrators, setOrchestrators] = useState<MainOrchestrator[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    let current = true;
-    setError(null);
-    void rpc.call("agent_orchestrators_list", projectId ? { projectId } : {}).then((result) => {
-      if (current) setOrchestrators(result);
-    }).catch((cause) => { if (current) setError(errorMessage(cause)); });
-    return () => { current = false; };
-  }, [rpc, projectId, revision]);
-  return { orchestrators, error, reload: () => setRevision((value) => value + 1) };
+  const query = useFlatProfiles(projectId);
+  const orchestrators = query.data?.map((profile) => ({ ...profile, teamIds: [] as string[] })) ?? null;
+  return { orchestrators, error: query.error ? errorMessage(query.error) : null, reload: query.refetch };
 }
 
-export function NewThreadProfilePicker({ teams, orchestrators, value, onChange }: {
+export function NewThreadProfilePicker({ teams, orchestrators, value, onChange, projectId }: {
+  projectId?: string;
   teams: readonly AgentTeam[];
   orchestrators: readonly MainOrchestrator[];
   value: string;
@@ -96,24 +89,23 @@ export function NewThreadProfilePicker({ teams, orchestrators, value, onChange }
       {team || orchestrator ? (
         <div className="min-w-0 space-y-3">
           {team ? <TeamComposition team={team} /> : null}
-          {orchestrator ? <OrchestratorComposition orchestrator={orchestrator} teams={teams} /> : null}
+          {orchestrator ? <OrchestratorComposition orchestrator={orchestrator} projectId={projectId} /> : null}
         </div>
       ) : value ? <p className="text-sm text-muted-foreground">This profile is unavailable.</p> : null}
     </fieldset>
   );
 }
 
-export function OrchestratorComposition({ orchestrator, teams }: { orchestrator: MainOrchestrator; teams: readonly AgentTeam[] }) {
+export function OrchestratorComposition({ orchestrator, projectId }: { orchestrator: MainOrchestrator & { workerIds?: string[] }; projectId?: string }) {
+  const workers = useWorkerProfiles(projectId);
   return (
     <>
       <RoleDetails role={orchestrator} label="Orchestrator" />
-      <h3 className="text-sm font-semibold">Teams</h3>
-      {orchestrator.teamIds.map((teamId) => {
-        const linkedTeam = teams.find(({ id, scope }) => id === teamId && (orchestrator.scope !== "global" || scope === "global"));
-        return linkedTeam
-          ? <TeamComposition key={teamId} team={linkedTeam} />
-          : <p key={teamId} className="text-sm text-muted-foreground">Team unavailable.</p>;
-      })}
+      <h3 className="text-sm font-semibold">Worker pool</h3>
+      {orchestrator.workerIds?.length ? orchestrator.workerIds.map((id) => {
+        const worker = workers.data?.find((profile) => profile.id === id);
+        return worker ? <RoleDetails key={id} role={worker} label="Worker" /> : null;
+      }) : <p className="text-sm text-muted-foreground">No workers selected.</p>}
     </>
   );
 }

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { act, fireEvent, waitFor } from "@testing-library/react";
-import type { ExperimentalThread } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, expect, it, vi } from "vitest";
 import { agentTeamRpc } from "../lib/agent-team-contract";
+import { agentTeamRpc as flatRpc } from "../lib/orchestrator-contract";
 import {
   WORKSPACE_EXTENSIONS_SYMBOL,
   type WorkspaceExtensionRegistration,
@@ -108,8 +108,7 @@ it("shows the composer Orchestrator button in Project Workspace when enabled and
   const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!;
   const draft = app.composerCustomizations.find(({ scopes }) => scopes?.includes("new-thread"))!;
   const threadContract = {
-    agent_teams_list: agentTeamRpc.agent_teams_list,
-    agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
+    agent_flat_orchestrators_list: flatRpc.agent_flat_orchestrators_list,
     agent_thread_selection: agentTeamRpc.agent_thread_selection,
   };
 
@@ -123,8 +122,7 @@ it("shows the composer Orchestrator button in Project Workspace when enabled and
       context: { projectId, threadId: "thr_ws" },
       experimental_rpcContract: threadContract,
       rpc: {
-        agent_teams_list: () => [reviewTeam],
-        agent_orchestrators_list: () => [],
+        agent_flat_orchestrators_list: () => [],
         agent_thread_selection: () => ({ profile: null, active: false, parentThreadId: null }),
       },
     });
@@ -200,11 +198,10 @@ it.each([null, "thr_parent"])("only applies profile models to a root composer (p
     ...reviewTeam.orchestrator,
     name: "Coordinator",
     execution: { providerId: "codex", model: "coordinator-model", reasoningLevel: "high" },
-    teamIds: [teamId],
+    workerIds: [reviewTeam.workers[0].id],
   };
   const threadContract = {
-    agent_teams_list: agentTeamRpc.agent_teams_list,
-    agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
+    agent_flat_orchestrators_list: flatRpc.agent_flat_orchestrators_list,
     agent_thread_selection: agentTeamRpc.agent_thread_selection,
     agent_thread_set: agentTeamRpc.agent_thread_set,
   };
@@ -213,8 +210,7 @@ it.each([null, "thr_parent"])("only applies profile models to a root composer (p
     context: { projectId, threadId: "thr_ws" },
     experimental_rpcContract: threadContract,
     rpc: {
-      agent_teams_list: () => [reviewTeam],
-      agent_orchestrators_list: () => [coordinator],
+      agent_flat_orchestrators_list: () => [coordinator],
       agent_thread_selection: () => ({ profile, active: !!profile, parentThreadId }),
       agent_thread_set: (input) => {
         profile = "orchestratorId" in input
@@ -226,12 +222,6 @@ it.each([null, "thr_parent"])("only applies profile models to a root composer (p
   });
   try {
     fireEvent.click(slot.getByRole("button", { name: "Orchestrator" }));
-    const teamButton = await slot.findByRole("button", { name: reviewTeam.name });
-    await waitFor(() => expect(teamButton.getAttribute("aria-disabled")).toBe("false"));
-    fireEvent.click(teamButton);
-    await waitFor(() => expect(teamButton.getAttribute("aria-pressed")).toBe("true"));
-
-    fireEvent.click(slot.getByRole("tab", { name: "Orchestrators" }));
     const coordinatorButton = await slot.findByRole("button", { name: coordinator.name });
     await waitFor(() => expect(coordinatorButton.getAttribute("aria-disabled")).toBe("false"));
     fireEvent.click(coordinatorButton);
@@ -240,7 +230,7 @@ it.each([null, "thr_parent"])("only applies profile models to a root composer (p
       expect(coordinatorButton.getAttribute("aria-disabled")).toBe("false");
     });
     expect(slot.inspection.composer.selections.map(({ model }) => model)).toEqual(
-      parentThreadId === null ? [reviewTeam.orchestrator.execution.model, coordinator.execution.model] : [],
+      parentThreadId === null ? [coordinator.execution.model] : [],
     );
   } finally {
     slot.lifecycle.unmount();
@@ -252,8 +242,7 @@ it("hides the composer Orchestrator button when disabled globally or in the proj
   const app = await loadApp();
   const existing = app.composerCustomizations.find(({ scopes }) => scopes?.includes("thread"))!;
   const threadContract = {
-    agent_teams_list: agentTeamRpc.agent_teams_list,
-    agent_orchestrators_list: agentTeamRpc.agent_orchestrators_list,
+    agent_flat_orchestrators_list: flatRpc.agent_flat_orchestrators_list,
     agent_thread_selection: agentTeamRpc.agent_thread_selection,
   };
 
@@ -262,8 +251,7 @@ it("hides the composer Orchestrator button when disabled globally or in the proj
     context: { projectId, threadId: "thr_ws" },
     experimental_rpcContract: threadContract,
     rpc: {
-      agent_teams_list: () => [reviewTeam],
-      agent_orchestrators_list: () => [],
+      agent_flat_orchestrators_list: () => [],
       agent_thread_selection: () => ({ profile: null, active: false, parentThreadId: null }),
     },
   });
@@ -338,7 +326,7 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
   expect(registered[0].tabs![0].scopes).toEqual(["space"]);
 
   const callRpc = vi.fn(async ({ method }: { pluginId: string; method: string }) => {
-    if (method === "agent_teams_list") return [reviewTeam];
+    if (method === "agent_flat_orchestrators_list") return [{ ...reviewTeam.orchestrator, name: "Review orchestrator", workerIds: [] }];
     return [];
   });
   const spaceContext: WorkspaceTabContext = {
@@ -369,12 +357,12 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
     },
   );
   try {
-    expect(await tabSlot.findByText("Review team")).toBeTruthy();
-    expect(tabSlot.getByRole("button", { name: "This space" })).toBeTruthy();
-    expect(tabSlot.getByRole("button", { name: "Global library" })).toBeTruthy();
+    expect(await tabSlot.findByText("Review orchestrator")).toBeTruthy();
+    expect(tabSlot.getByRole("option", { name: "This space" })).toBeTruthy();
+    expect(tabSlot.getByRole("option", { name: "Global library" })).toBeTruthy();
     expect(callRpc).toHaveBeenCalledWith(expect.objectContaining({
       pluginId: "bbflow-orchestrator",
-      method: "agent_teams_list",
+      method: "agent_flat_orchestrators_list",
       input: { projectId: spaceBackingProjectId },
     }));
   } finally {
@@ -385,96 +373,44 @@ it("registers the Project Workspace extension with a space-only Orchestrator tab
   expect(disposeSpy).toHaveBeenCalledTimes(1);
 });
 
-it("shows a Team chat toggle in the thread header row and renders the Team chat side-panel tab", async () => {
+it("omits the legacy team chat surfaces", async () => {
   const app = await loadApp();
-  const headerRow = app.threadHeaderRows.find(({ id }) => id === "team-chat-toggle");
-  const tab = app.tabs.find(({ id, context }) => id === "team-chat" && context.kind === "thread");
-  expect(headerRow).toBeDefined();
-  expect(tab).toBeDefined();
+  expect(app.threadHeaderRows.some(({ id }) => id === "team-chat-toggle")).toBe(false);
+  expect(app.tabs.some(({ id }) => id === "team-chat")).toBe(false);
+});
 
-  const chatContract = { agent_team_chat: agentTeamRpc.agent_team_chat };
-  const threadId = "thr_team_lead";
-  const chatPage = {
-    name: "Review team",
-    teamId,
-    threadId,
-    messages: [{
-      id: 1,
-      author: "Lead",
-      kind: "task" as const,
-      text: "Check the diff for regressions.",
-      threadId,
-      recipient: "Reviewer",
-      time: "2026-12-17T14:00:00.000Z",
-    }],
-    nextBefore: null,
+it.each(["worker", "orchestrator"])("saves a global %s with JSON-only input", async (kind) => {
+  const { WorkerProfiles } = await import("../components/worker-profiles");
+  const worker = { ...reviewTeam.workers[0], scope: "global" as const, badgeColor: "#123456" };
+  const orchestrator = { ...reviewTeam.orchestrator, scope: "global" as const, badgeColor: "#123456", workerIds: [worker.id] };
+  const contract = {
+    agent_workers_list: flatRpc.agent_workers_list,
+    agent_flat_orchestrators_list: flatRpc.agent_flat_orchestrators_list,
+    agent_workers_save: flatRpc.agent_workers_save,
+    agent_flat_orchestrators_save: flatRpc.agent_flat_orchestrators_save,
+    reserve_provider_available: flatRpc.reserve_provider_available,
   };
-
-  const emptyRow = renderSlot(headerRow!, { threadId, projectId, environment: null }, {
-    experimental_rpcContract: chatContract,
-    rpc: { agent_team_chat: () => null },
-  });
-  try {
-    await waitFor(() => expect(emptyRow.inspection.rpcCalls).toHaveLength(1));
-    expect(emptyRow.queryByRole("button", { name: /Team chat/i })).toBeNull();
-  } finally {
-    emptyRow.lifecycle.unmount();
-  }
-
-  const activeRow = renderSlot(headerRow!, { threadId, projectId, environment: null }, {
-    pluginId: "bbflow-orchestrator",
-    experimental_rpcContract: chatContract,
-    rpc: { agent_team_chat: () => chatPage },
-    experimental_panel: { toggleTab: () => true },
-    experimental_panelTabs: {
-      open: true,
-      selectedKey: "tab-team-chat",
-      tabs: [{
-        key: "tab-team-chat",
-        title: "Team chat",
-        status: null,
-        closable: false,
-        detail: {
-          kind: "plugin",
-          pluginId: "bbflow-orchestrator",
-          tab: { id: "team-chat", context: { kind: "thread" }, availability: "fixed" },
-          params: null,
-        },
-      }],
+  const save = vi.fn();
+  const slot = renderSlot<Record<string, never>, typeof contract>({ component: WorkerProfiles }, {}, {
+    experimental_rpcContract: contract,
+    rpc: {
+      agent_workers_list: () => [worker],
+      agent_flat_orchestrators_list: () => [orchestrator],
+      agent_workers_save: (input) => { save(input); return worker; },
+      agent_flat_orchestrators_save: (input) => { save(input); return orchestrator; },
+      reserve_provider_available: () => false,
     },
   });
+  const selected = kind === "worker" ? worker : orchestrator;
   try {
-    const toggle = await activeRow.findByRole("button", { name: /Team chat/i });
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
-    expect(activeRow.container.textContent).toContain("Review team");
-    expect(toggle.textContent).toContain("1");
-    fireEvent.click(toggle);
-    expect(activeRow.inspection.experimental_panelCalls).toContainEqual({
-      method: "toggleTab",
-      options: { tab: { id: "team-chat", context: { kind: "thread" }, availability: "fixed" } },
-    });
+    if (kind === "worker") fireEvent.click(slot.getByRole("button", { name: "Workers" }));
+    fireEvent.click(await slot.findByText(selected.name));
+    fireEvent.click(slot.getByRole("button", { name: "Use default color" }));
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    const { scope, badgeColor, ...profile } = selected;
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(save.mock.calls[0][0]).toStrictEqual({ scope, [kind]: profile });
   } finally {
-    activeRow.lifecycle.unmount();
-  }
-
-  const tabSlot = renderSlot(
-    { component: tab!.component as React.ComponentType<{ threadId: string; environment: null }> },
-    { threadId, environment: null },
-    {
-      experimental_rpcContract: chatContract,
-      threads: {
-        [threadId]: {
-          status: "ready",
-          thread: { id: threadId, projectId } as ExperimentalThread,
-        },
-      },
-      rpc: { agent_team_chat: () => chatPage },
-    },
-  );
-  try {
-    expect(await tabSlot.findByText("Check the diff for regressions.")).toBeTruthy();
-    expect(tabSlot.getByRole("region", { name: "Team chat" }).textContent).toContain("Review team");
-  } finally {
-    tabSlot.lifecycle.unmount();
+    slot.lifecycle.unmount();
   }
 });

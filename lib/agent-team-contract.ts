@@ -50,7 +50,7 @@ export const agentTeamSchema = z.object({
 export const agentPromptSchema = z.string().trim().min(1).max(24000);
 export type AgentRole = z.infer<typeof agentRoleSchema>;
 export type AgentTeam = z.infer<typeof agentTeamSchema>;
-export const coordinatorRoleSchema = agentRoleSchema.extend({ scope: globalScope });
+export const coordinatorRoleSchema = agentRoleSchema.extend({ scope: globalScope, flat: z.literal(true).optional() });
 export const mainOrchestratorSchema = coordinatorRoleSchema.extend({
   teamIds: z.array(z.uuid()).min(1).refine((ids) => new Set(ids).size === ids.length, "Choose each team once."),
 });

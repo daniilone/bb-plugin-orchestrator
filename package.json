@@ -11,7 +11,7 @@
   },
   "bb": {
     "name": "Orchestrator",
-    "description": "Configure agent teams and orchestrators, assign profiles to BB threads, and follow team discussions.",
+    "description": "Configure orchestrators and reusable worker pools for direct delegation in BB threads.",
     "branding": {
       "icon": "./assets/orchestrator.svg",
       "experimental_icons": {
@@ -50,7 +50,7 @@
     "clsx": "^2.1.1",
     "tailwind-merge": "^3.7.3"
   },
-  "description": "Configure agent teams and orchestrators, assign profiles to BB threads, and follow team discussions.",
+  "description": "Configure orchestrators and reusable worker pools for direct delegation in BB threads.",
   "license": "MIT",
   "scripts": {
     "build": "bb plugin build",
